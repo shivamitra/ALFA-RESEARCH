@@ -1,0 +1,786 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated ALFA RESEARCH user profile with server-governed RBAC role and PII restricted to owner and authorized administrators.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Registered account email address.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User full name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Mobile phone number.",
+          "maxLength": 20
+        },
+        "role": {
+          "type": "string",
+          "description": "Trusted RBAC role; always MEMBER on self-registration.",
+          "enum": ["SUPER_ADMIN", "ADMIN", "RESEARCH_EDITOR", "SUPPORT_STAFF", "MEMBER"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Account lifecycle status.",
+          "enum": ["ACTIVE", "PENDING_VERIFICATION", "SUSPENDED", "CLOSED"]
+        },
+        "emailVerified": {
+          "type": "boolean",
+          "description": "Whether the user email has been verified."
+        },
+        "termsAccepted": {
+          "type": "boolean",
+          "description": "Confirmation that draft terms and privacy policy were accepted at registration."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of account creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest profile modification."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "role",
+        "status",
+        "emailVerified",
+        "termsAccepted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SubscriptionRecord": {
+      "title": "SubscriptionRecord",
+      "description": "Member subscription entitlement record managed strictly by administrators and trusted billing workflows.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["educational-access", "equity-cash", "futures-options", "combined-research"]
+        },
+        "billingPeriod": {
+          "type": "string",
+          "enum": ["monthly", "quarterly", "annual"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["INACTIVE", "PENDING_REGULATORY_ACTIVATION", "ACTIVE", "CANCELLED", "EXPIRED"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "planId", "billingPeriod", "status", "createdAt", "updatedAt"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Payment transaction ledger record (never stores card or banking credentials).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subscriptionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "amountInr": {
+          "type": "number",
+          "description": "Transaction amount in INR."
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["INR"]
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["razorpay_test", "razorpay_live"]
+        },
+        "providerOrderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["CREATED", "AUTHORIZED", "CAPTURED", "FAILED", "REFUNDED"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "subscriptionId",
+        "amountInr",
+        "currency",
+        "provider",
+        "providerOrderId",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ResearchCall": {
+      "title": "ResearchCall",
+      "description": "Structured research record moving through Draft -> Under Review -> Published -> Closed with immutable original publication.",
+      "type": "object",
+      "properties": {
+        "instrumentName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "exchange": {
+          "type": "string",
+          "enum": ["NSE", "BSE"]
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-&]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "EQUITY_INTRADAY",
+            "EQUITY_BTST",
+            "EQUITY_SWING",
+            "EQUITY_DELIVERY",
+            "FO_INDEX_OPTIONS",
+            "FO_STOCK_OPTIONS",
+            "FO_STOCK_FUTURES",
+            "FO_EXPIRY"
+          ]
+        },
+        "entryMin": {
+          "type": "number"
+        },
+        "entryMax": {
+          "type": "number"
+        },
+        "stopLoss": {
+          "type": "number"
+        },
+        "investmentHorizon": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 5000
+        },
+        "riskClassification": {
+          "type": "string",
+          "enum": ["Moderate", "Moderately High", "High"]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Draft",
+            "Under Review",
+            "Published",
+            "Active",
+            "Target Reached",
+            "Stop-Loss Reached",
+            "Closed",
+            "Cancelled",
+            "Suspended"
+          ]
+        },
+        "revisionNumber": {
+          "type": "number"
+        },
+        "isIllustrativeDemo": {
+          "type": "boolean"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "instrumentName",
+        "exchange",
+        "symbol",
+        "category",
+        "entryMin",
+        "entryMax",
+        "stopLoss",
+        "investmentHorizon",
+        "rationale",
+        "riskClassification",
+        "status",
+        "revisionNumber",
+        "isIllustrativeDemo",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ResearchRevision": {
+      "title": "ResearchRevision",
+      "description": "Immutable append-only revision snapshot preserving every published version of a research call.",
+      "type": "object",
+      "properties": {
+        "researchCallId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "revisionNumber": {
+          "type": "number"
+        },
+        "changeSummary": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 1000
+        },
+        "editedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["researchCallId", "revisionNumber", "changeSummary", "editedByUid", "createdAt"]
+    },
+    "ResearchOutcome": {
+      "title": "ResearchOutcome",
+      "description": "Documented closure record capturing entry/exit prices, corporate action adjustments, and result classification.",
+      "type": "object",
+      "properties": {
+        "researchCallId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "exitPrice": {
+          "type": "number"
+        },
+        "transactionCostBps": {
+          "type": "number"
+        },
+        "corporateActionsAdjusted": {
+          "type": "boolean"
+        },
+        "priceDataSource": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "resultClassification": {
+          "type": "string",
+          "enum": ["Illustrative", "Backtested", "Actual"]
+        },
+        "holdingPeriodDays": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "researchCallId",
+        "entryPrice",
+        "exitPrice",
+        "transactionCostBps",
+        "corporateActionsAdjusted",
+        "priceDataSource",
+        "resultClassification",
+        "holdingPeriodDays",
+        "createdAt"
+      ]
+    },
+    "WatchlistItem": {
+      "title": "WatchlistItem",
+      "description": "User-owned saved market instrument entry.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "exchange": {
+          "type": "string",
+          "enum": ["NSE", "BSE"]
+        },
+        "instrumentName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "symbol", "exchange", "instrumentName", "category", "createdAt", "updatedAt"]
+    },
+    "NotificationRecord": {
+      "title": "NotificationRecord",
+      "description": "In-app notification addressed to a specific member.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "body": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 1000
+        },
+        "category": {
+          "type": "string",
+          "enum": ["compliance", "editorial", "research", "account"]
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "title", "body", "category", "read", "createdAt", "updatedAt"]
+    },
+    "Article": {
+      "title": "Article",
+      "description": "Educational Market Insights monograph managed by Research Editors and Admins.",
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 180
+        },
+        "category": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "excerpt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600
+        },
+        "published": {
+          "type": "boolean"
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["slug", "title", "category", "excerpt", "published", "authorUid", "createdAt", "updatedAt"]
+    },
+    "EnquiryRecord": {
+      "title": "EnquiryRecord",
+      "description": "General website enquiry submitted via validated public form. Private PII readable only by authorized support and admin roles.",
+      "type": "object",
+      "properties": {
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 20
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "general_enquiry",
+            "methodology_question",
+            "educational_content",
+            "membership_information",
+            "compliance_or_legal",
+            "institutional_media"
+          ]
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 150
+        },
+        "message": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 2500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["NEW", "IN_PROGRESS", "RESOLVED", "CLOSED"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["public_contact_form", "member_portal"]
+        },
+        "assignedToUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "fullName",
+        "email",
+        "phone",
+        "category",
+        "subject",
+        "message",
+        "status",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ComplaintRecord": {
+      "title": "ComplaintRecord",
+      "description": "Grievance or formal complaint record tracked by Support Staff and Administrators.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "complainantName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 3000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "UNDER_REVIEW", "RESOLVED", "CLOSED"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "complainantName",
+        "email",
+        "subject",
+        "description",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Strictly append-only administrative and security audit record. Cannot be updated or deleted.",
+      "type": "object",
+      "properties": {
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "USER_ROLE_CHANGED",
+            "ACCOUNT_STATUS_CHANGED",
+            "ENQUIRY_STATUS_CHANGED",
+            "COMPLIANCE_SETTING_CHANGED",
+            "SUBSCRIPTION_ENTITLEMENT_CHANGED",
+            "RESEARCH_WORKFLOW_ACTION",
+            "ADMIN_SENSITIVE_ACCESS"
+          ]
+        },
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorRole": {
+          "type": "string",
+          "enum": ["SUPER_ADMIN", "ADMIN", "RESEARCH_EDITOR", "SUPPORT_STAFF", "MEMBER"]
+        },
+        "targetCollection": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "targetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "actionResult": {
+          "type": "string",
+          "enum": ["SUCCESS", "DENIED", "FAILURE"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "eventType",
+        "actorUid",
+        "actorRole",
+        "targetCollection",
+        "targetId",
+        "actionResult",
+        "summary",
+        "createdAt"
+      ]
+    },
+    "ComplianceSettings": {
+      "title": "ComplianceSettings",
+      "description": "Global server/Super-Admin governed Regulatory Activation Gate configuration.",
+      "type": "object",
+      "properties": {
+        "regulatoryStatus": {
+          "type": "string",
+          "enum": ["DEVELOPMENT_EDUCATIONAL", "AUTHORIZED_RESEARCH"]
+        },
+        "registrationVerified": {
+          "type": "boolean"
+        },
+        "requiredDisclosuresApproved": {
+          "type": "boolean"
+        },
+        "legalReviewCompleted": {
+          "type": "boolean"
+        },
+        "paidResearchDistributionEnabled": {
+          "type": "boolean"
+        },
+        "paidSubscriptionCollectionEnabled": {
+          "type": "boolean"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "regulatoryStatus",
+        "registrationVerified",
+        "requiredDisclosuresApproved",
+        "legalReviewCompleted",
+        "paidResearchDistributionEnabled",
+        "paidSubscriptionCollectionEnabled",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles and server-governed RBAC role records."
+    },
+    "/subscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/SubscriptionRecord" },
+      "description": "Member subscription entitlements."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentRecord" },
+      "description": "Payment ledger records without card credentials."
+    },
+    "/researchCalls/{callId}": {
+      "schema": { "$ref": "#/entities/ResearchCall" },
+      "description": "Research workflow records gated by compliance activation."
+    },
+    "/researchRevisions/{revisionId}": {
+      "schema": { "$ref": "#/entities/ResearchRevision" },
+      "description": "Immutable append-only revision history for published research."
+    },
+    "/researchOutcomes/{outcomeId}": {
+      "schema": { "$ref": "#/entities/ResearchOutcome" },
+      "description": "Verified research closure outcomes."
+    },
+    "/watchlists/{watchlistId}": {
+      "schema": { "$ref": "#/entities/WatchlistItem" },
+      "description": "User-owned saved instrument watchlists."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationRecord" },
+      "description": "Member-scoped in-app notifications."
+    },
+    "/articles/{articleId}": {
+      "schema": { "$ref": "#/entities/Article" },
+      "description": "Educational Market Insights monographs."
+    },
+    "/enquiries/{enquiryId}": {
+      "schema": { "$ref": "#/entities/EnquiryRecord" },
+      "description": "Validated public enquiries accessible only to Support Staff and Admins."
+    },
+    "/complaints/{complaintId}": {
+      "schema": { "$ref": "#/entities/ComplaintRecord" },
+      "description": "Member complaints and grievance tracking records."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only security and administrative audit trail."
+    },
+    "/complianceSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/ComplianceSettings" },
+      "description": "Global Regulatory Activation Gate settings (document ID: global)."
+    }
+  }
+}

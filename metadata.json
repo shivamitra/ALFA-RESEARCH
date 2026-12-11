@@ -1,0 +1,6 @@
+{
+  "name": "ALFA RESEARCH",
+  "description": "Institutional financial research, market intelligence, and disciplined equity analysis platform for Indian capital markets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

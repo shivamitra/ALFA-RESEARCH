@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "alfa-research",
+    "alfa-research": "alfa-research"
+  }
+}
