@@ -3697,5 +3697,346 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
       }
     });
   });
+
+  describe('10. Vercel Node.js ERR_REQUIRE_ESM & JWKS Verification Regression Tests', () => {
+    it('loads firebase-admin/auth, jwks-rsa, and compiled /api/index.ts with --no-experimental-require-module without ERR_REQUIRE_ESM', async () => {
+      const rootDir = process.cwd();
+      const jwksPkgPath = path.resolve(rootDir, 'node_modules/jwks-rsa/package.json');
+      const jwksPkg = JSON.parse(fs.readFileSync(jwksPkgPath, 'utf8')) as {
+        version: string;
+        dependencies?: Record<string, string>;
+      };
+
+      const nestedJosePkgPath = path.resolve(
+        rootDir,
+        'node_modules/jwks-rsa/node_modules/jose/package.json'
+      );
+      const rootJosePkgPath = path.resolve(rootDir, 'node_modules/jose/package.json');
+      const resolvedJosePkgPath = fs.existsSync(nestedJosePkgPath)
+        ? nestedJosePkgPath
+        : rootJosePkgPath;
+      const resolvedJosePkg = JSON.parse(fs.readFileSync(resolvedJosePkgPath, 'utf8')) as {
+        version: string;
+        exports?: { '.'?: { require?: string } };
+      };
+
+      expect(jwksPkg.version.startsWith('3.')).toBe(true);
+      expect(resolvedJosePkg.version.startsWith('4.')).toBe(true);
+      expect(resolvedJosePkg.exports?.['.']?.require).toBe('./dist/node/cjs/index.js');
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alfa-no-req-esm-'));
+      try {
+        fs.writeFileSync(
+          path.join(tmpDir, 'package.json'),
+          JSON.stringify({ type: 'module' }),
+          'utf8'
+        );
+        fs.symlinkSync(
+          path.resolve(rootDir, 'node_modules'),
+          path.join(tmpDir, 'node_modules'),
+          'dir'
+        );
+
+        await esbuild.build({
+          entryPoints: [
+            path.resolve(rootDir, 'api/index.ts'),
+            path.resolve(rootDir, 'server.ts'),
+            path.resolve(rootDir, 'src/lib/requestSecurity.ts'),
+            path.resolve(rootDir, 'src/lib/firebaseAdmin.ts'),
+            path.resolve(rootDir, 'src/middleware/authMiddleware.ts'),
+            path.resolve(rootDir, 'src/middleware/roleMiddleware.ts'),
+            path.resolve(rootDir, 'src/services/complianceService.ts'),
+            path.resolve(rootDir, 'src/config/rbac.ts'),
+            path.resolve(rootDir, 'src/types/domain.ts'),
+          ],
+          outbase: rootDir,
+          bundle: false,
+          platform: 'node',
+          target: 'node22',
+          format: 'esm',
+          outdir: tmpDir,
+        });
+
+        const compiledIndexUrl = pathToFileURL(path.join(tmpDir, 'api/index.js')).href;
+        const unsignedJwtHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString(
+          'base64url'
+        );
+        const unsignedJwtPayload = Buffer.from(
+          JSON.stringify({
+            iss: 'https://securetoken.google.com/alfa-research',
+            aud: 'alfa-research',
+            sub: 'forged-uid',
+            role: 'SUPER_ADMIN',
+          })
+        ).toString('base64url');
+        const unsignedJwt = `${unsignedJwtHeader}.${unsignedJwtPayload}.`;
+
+        const probeOutput = execFileSync(
+          process.execPath,
+          [
+            '--no-experimental-require-module',
+            '--input-type=module',
+            '-e',
+            `
+              import http from 'node:http';
+              import { getAuth } from 'firebase-admin/auth';
+              const mod = await import(${JSON.stringify(compiledIndexUrl)});
+              const srv = http.createServer(mod.default);
+              await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+              const port = srv.address().port;
+              const healthRes = await fetch('http://127.0.0.1:' + port + '/api/index?__alfa_path=health');
+              const unauthRes = await fetch('http://127.0.0.1:' + port + '/api/index?__alfa_path=auth/me');
+              const invalidRes = await fetch('http://127.0.0.1:' + port + '/api/index?__alfa_path=auth/me', {
+                headers: { Authorization: 'Bearer invalid.jwt.token' }
+              });
+              const unsignedRes = await fetch('http://127.0.0.1:' + port + '/api/index?__alfa_path=auth/me', {
+                headers: { Authorization: 'Bearer ' + ${JSON.stringify(unsignedJwt)} }
+              });
+              await new Promise((r) => srv.close(r));
+              console.log(JSON.stringify({
+                hasGetAuth: typeof getAuth === 'function',
+                healthStatus: healthRes.status,
+                unauthStatus: unauthRes.status,
+                unauthError: (await unauthRes.json()).error,
+                invalidStatus: invalidRes.status,
+                invalidError: (await invalidRes.json()).error,
+                unsignedStatus: unsignedRes.status,
+                unsignedError: (await unsignedRes.json()).error,
+              }));
+            `,
+          ],
+          {
+            env: {
+              PATH: process.env.PATH,
+              VERCEL: '1',
+              NODE_ENV: 'production',
+              FIREBASE_PROJECT_ID: 'alfa-research',
+              VITE_FIREBASE_PROJECT_ID: 'alfa-research',
+              FIREBASE_ADMIN_IAM_ENABLED: 'false',
+            },
+            encoding: 'utf8',
+          }
+        );
+
+        expect(JSON.parse(probeOutput.trim())).toEqual({
+          hasGetAuth: true,
+          healthStatus: 200,
+          unauthStatus: 401,
+          unauthError: 'UNAUTHENTICATED',
+          invalidStatus: 401,
+          invalidError: 'INVALID_CREDENTIALS',
+          unsignedStatus: 401,
+          unsignedError: 'INVALID_CREDENTIALS',
+        });
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('retrieves and caches JWKS keys via jwks-rsa + jose CJS under --no-experimental-require-module and rejects tampered, expired, unknown-kid, and invalid-claim tokens', () => {
+      const output = execFileSync(
+        process.execPath,
+        [
+          '--no-experimental-require-module',
+          '--input-type=module',
+          '-e',
+          `
+            import http from 'node:http';
+            import crypto from 'node:crypto';
+            import { createRequire } from 'node:module';
+
+            const req = createRequire(import.meta.url);
+            const adminReq = createRequire(req.resolve('firebase-admin/auth'));
+            const jwksRsa = adminReq('jwks-rsa');
+            const jwt = adminReq('jsonwebtoken');
+
+            const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+            const publicJwk = {
+              ...publicKey.export({ format: 'jwk' }),
+              kid: 'alfa-test-kid-1',
+              use: 'sig',
+              alg: 'RS256',
+            };
+
+            let jwksFetches = 0;
+            const jwksServer = http.createServer((request, response) => {
+              if (request.url === '/jwks.json') {
+                jwksFetches += 1;
+                response.writeHead(200, { 'Content-Type': 'application/json' });
+                response.end(JSON.stringify({ keys: [publicJwk] }));
+                return;
+              }
+              response.writeHead(404);
+              response.end();
+            });
+
+            await new Promise((resolve) => jwksServer.listen(0, '127.0.0.1', resolve));
+            const port = jwksServer.address().port;
+
+            try {
+              const client = jwksRsa({
+                jwksUri: 'http://127.0.0.1:' + port + '/jwks.json',
+                cache: true,
+                rateLimit: true,
+              });
+
+              const key1 = await client.getSigningKey('alfa-test-kid-1');
+              const key2 = await client.getSigningKey('alfa-test-kid-1');
+              const jwksFetchesAfterCachedLookup = jwksFetches;
+              const pem = key1.getPublicKey();
+
+              const validToken = jwt.sign(
+                { sub: 'uid-valid-1', email_verified: true },
+                privateKey,
+                {
+                  algorithm: 'RS256',
+                  keyid: 'alfa-test-kid-1',
+                  issuer: 'https://securetoken.google.com/alfa-research',
+                  audience: 'alfa-research',
+                  expiresIn: '5m',
+                }
+              );
+
+              const decodedValid = jwt.verify(validToken, pem, {
+                algorithms: ['RS256'],
+                issuer: 'https://securetoken.google.com/alfa-research',
+                audience: 'alfa-research',
+              });
+
+              const parts = validToken.split('.');
+              const tamperedToken = parts[0] + '.' + parts[1] + '.tamperedSigXYZ';
+
+              const expiredToken = jwt.sign(
+                { sub: 'uid-expired' },
+                privateKey,
+                {
+                  algorithm: 'RS256',
+                  keyid: 'alfa-test-kid-1',
+                  issuer: 'https://securetoken.google.com/alfa-research',
+                  audience: 'alfa-research',
+                  expiresIn: '-10s',
+                }
+              );
+
+              const hs256Token = jwt.sign(
+                { sub: 'uid-alg-confusion' },
+                pem,
+                {
+                  algorithm: 'HS256',
+                  issuer: 'https://securetoken.google.com/alfa-research',
+                  audience: 'alfa-research',
+                }
+              );
+
+              const wrongProjectToken = jwt.sign(
+                { sub: 'uid-wrong-proj' },
+                privateKey,
+                {
+                  algorithm: 'RS256',
+                  keyid: 'alfa-test-kid-1',
+                  issuer: 'https://securetoken.google.com/omega-safeguard-r2sm5',
+                  audience: 'omega-safeguard-r2sm5',
+                  expiresIn: '5m',
+                }
+              );
+
+              const checkReject = (fn) => {
+                try {
+                  fn();
+                  return false;
+                } catch {
+                  return true;
+                }
+              };
+
+              let unknownKidRejected = false;
+              try {
+                await client.getSigningKey('unknown-kid-999');
+              } catch {
+                unknownKidRejected = true;
+              }
+
+              console.log(JSON.stringify({
+                samePem: pem === key2.getPublicKey() && pem.includes('BEGIN PUBLIC KEY'),
+                jwksFetchesAfterCachedLookup,
+                jwksFetchesAfterUnknownKid: jwksFetches,
+                validSub: decodedValid.sub,
+                tamperedRejected: checkReject(() => jwt.verify(tamperedToken, pem, { algorithms: ['RS256'] })),
+                expiredRejected: checkReject(() => jwt.verify(expiredToken, pem, { algorithms: ['RS256'] })),
+                hs256Rejected: checkReject(() => jwt.verify(hs256Token, pem, { algorithms: ['RS256'] })),
+                wrongProjectRejected: checkReject(() =>
+                  jwt.verify(wrongProjectToken, pem, {
+                    algorithms: ['RS256'],
+                    issuer: 'https://securetoken.google.com/alfa-research',
+                    audience: 'alfa-research',
+                  })
+                ),
+                unknownKidRejected,
+              }));
+            } finally {
+              await new Promise((resolve) => jwksServer.close(resolve));
+            }
+          `,
+        ],
+        { encoding: 'utf8' }
+      );
+
+      expect(JSON.parse(output.trim())).toEqual({
+        samePem: true,
+        jwksFetchesAfterCachedLookup: 1,
+        jwksFetchesAfterUnknownKid: 2,
+        validSub: 'uid-valid-1',
+        tamperedRejected: true,
+        expiredRejected: true,
+        hs256Rejected: true,
+        wrongProjectRejected: true,
+        unknownKidRejected: true,
+      });
+    });
+
+    it('rejects empty, oversized, malformed, and unsigned tokens fail-closed in verifyFirebaseIdToken()', async () => {
+      const { verifyFirebaseIdToken } = await import('../src/lib/firebaseAdmin');
+
+      const prevProj = process.env.FIREBASE_PROJECT_ID;
+      const prevViteProj = process.env.VITE_FIREBASE_PROJECT_ID;
+      const prevIam = process.env.FIREBASE_ADMIN_IAM_ENABLED;
+      process.env.FIREBASE_PROJECT_ID = 'alfa-research';
+      process.env.VITE_FIREBASE_PROJECT_ID = 'alfa-research';
+      process.env.FIREBASE_ADMIN_IAM_ENABLED = 'false';
+
+      try {
+        await expect(verifyFirebaseIdToken('')).rejects.toThrow('INVALID_TOKEN_FORMAT');
+        await expect(verifyFirebaseIdToken('a'.repeat(8193))).rejects.toThrow(
+          'INVALID_TOKEN_FORMAT'
+        );
+        await expect(verifyFirebaseIdToken('not-a-valid-jwt')).rejects.toThrow();
+
+        const unsignedHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString(
+          'base64url'
+        );
+        const unsignedPayload = Buffer.from(
+          JSON.stringify({
+            iss: 'https://securetoken.google.com/alfa-research',
+            aud: 'alfa-research',
+            sub: 'forged-uid',
+            email: 'saurav3498@gmail.com',
+            email_verified: true,
+            role: 'SUPER_ADMIN',
+            exp: Math.floor(Date.now() / 1000) + 3600,
+          })
+        ).toString('base64url');
+        await expect(
+          verifyFirebaseIdToken(`${unsignedHeader}.${unsignedPayload}.`)
+        ).rejects.toThrow();
+      } finally {
+        if (prevProj === undefined) delete process.env.FIREBASE_PROJECT_ID;
+        else process.env.FIREBASE_PROJECT_ID = prevProj;
+        if (prevViteProj === undefined) delete process.env.VITE_FIREBASE_PROJECT_ID;
+        else process.env.VITE_FIREBASE_PROJECT_ID = prevViteProj;
+        if (prevIam === undefined) delete process.env.FIREBASE_ADMIN_IAM_ENABLED;
+        else process.env.FIREBASE_ADMIN_IAM_ENABLED = prevIam;
+      }
+    });
+  });
 });
 
