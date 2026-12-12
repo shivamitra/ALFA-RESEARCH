@@ -6,3 +6,29 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Build artifacts and local tooling
+dist-server/
+.vercel/
+
+# Environment files — keep only the example
+.env
+.env.*
+!.env.example
+
+# Firebase and service-account credentials
+*service-account*.json
+*firebase-adminsdk*.json
+credentials*.json
+serviceAccount*.json
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+
+# Debug and application logs
+*-debug.log
+*.log
