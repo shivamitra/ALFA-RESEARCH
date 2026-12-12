@@ -1,12 +1,12 @@
 import type { NextFunction, Response } from 'express';
-import { hasAnyRole, hasPermission, type Permission } from '../config/rbac';
-import type { UserRole } from '../types/domain';
-import type { AuthenticatedRequest } from './authMiddleware';
+import { hasAnyRole, hasPermission, type Permission } from '../config/rbac.js';
+import type { UserRole } from '../types/domain.js';
+import type { AuthenticatedRequest } from './authMiddleware.js';
 import {
   isPaidSubscriptionPermitted,
   isRegulatedResearchPermitted,
   type ServerComplianceConfig,
-} from '../services/complianceService';
+} from '../services/complianceService.js';
 
 export function requireRole(...allowedRoles: UserRole[]) {
   return function roleGuard(

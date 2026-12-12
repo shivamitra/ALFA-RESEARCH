@@ -1,4 +1,4 @@
-import type { ComplianceStatus, RegulatoryMode } from '../types/domain';
+import type { ComplianceStatus, RegulatoryMode } from '../types/domain.js';
 
 export const VERIFICATION_CHECKLIST_KEYS = [
   'registrationEligibilityVerified',

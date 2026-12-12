@@ -1,9 +1,14 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { getApps, initializeApp, type App } from 'firebase-admin/app';
+import { cert, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
-import { FieldValue, getFirestore, type Firestore } from 'firebase-admin/firestore';
+import {
+  FieldValue,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase-admin/firestore';
 import {
   canChangeUserRole,
   canUpdateAccountStatus,
@@ -11,21 +16,23 @@ import {
   isBootstrappedSuperAdminEmail,
   isValidRole,
   normalizeEmail,
-} from '../config/rbac';
+} from '../config/rbac.js';
 import {
   createDefaultComplianceConfig,
   isPaidSubscriptionPermitted,
   isValidVerificationChecklistShape,
   validateComplianceUpdate,
   type ServerComplianceConfig,
-} from '../services/complianceService';
+} from '../services/complianceService.js';
 import type {
   AccountStatus,
   AuditEventType,
   BillingPeriod,
   EnquiryCategory,
   UserRole,
-} from '../types/domain';
+} from '../types/domain.js';
+
+export const LEGACY_DEV_FIREBASE_PROJECT_ID = 'omega-safeguard-r2sm5' as const;
 
 export const REQUIRED_ADMIN_IAM_ROLES = [
   'roles/datastore.user',
@@ -40,7 +47,7 @@ export class AdminIamUnavailableError extends Error {
     super(
       `Trusted server operation "${operation}" requires Firebase Admin IAM permissions (${REQUIRED_ADMIN_IAM_ROLES.join(
         ', '
-      )}) and FIREBASE_ADMIN_IAM_ENABLED=true on a user-owned Firebase project.`
+      )}), valid server-side credentials (or Cloud Run/local ADC), and FIREBASE_ADMIN_IAM_ENABLED=true on a user-owned Firebase project.`
     );
     this.name = 'AdminIamUnavailableError';
   }
@@ -55,6 +62,14 @@ export interface ServerFirebaseEnvInput {
   FIREBASE_PROJECT_ID?: string;
   FIREBASE_DATABASE_ID?: string;
   FIREBASE_ADMIN_IAM_ENABLED?: string;
+  FIREBASE_CLIENT_EMAIL?: string;
+  FIREBASE_PRIVATE_KEY?: string;
+  FIREBASE_REQUIRE_EXPLICIT_CONFIG?: string;
+  GOOGLE_APPLICATION_CREDENTIALS?: string;
+  NODE_ENV?: string;
+  VERCEL?: string;
+  API_ONLY_MODE?: string;
+  VITE_REQUIRE_EXPLICIT_FIREBASE_CONFIG?: string;
   VITE_FIREBASE_PROJECT_ID?: string;
   VITE_FIREBASE_DATABASE_ID?: string;
 }
@@ -67,8 +82,29 @@ export interface ResolvedServerFirebaseConfig {
   clientServerProjectMismatch: boolean;
 }
 
+export type ResolvedAdminCredential =
+  | { mode: 'service_account'; projectId: string; clientEmail: string; privateKey: string }
+  | { mode: 'adc' }
+  | { mode: 'missing_vercel_credentials'; reason: string }
+  | { mode: 'invalid'; reason: string };
+
 function clean(value: string | undefined): string {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+export function isVercelRuntime(env: ServerFirebaseEnvInput = process.env): boolean {
+  const raw = clean(env.VERCEL).toLowerCase();
+  return raw === '1' || raw === 'true';
+}
+
+export function isStrictServerFirebaseMode(env: ServerFirebaseEnvInput = process.env): boolean {
+  return (
+    isVercelRuntime(env) ||
+    clean(env.NODE_ENV).toLowerCase() === 'production' ||
+    clean(env.API_ONLY_MODE).toLowerCase() === 'true' ||
+    clean(env.FIREBASE_REQUIRE_EXPLICIT_CONFIG).toLowerCase() === 'true' ||
+    clean(env.VITE_REQUIRE_EXPLICIT_FIREBASE_CONFIG).toLowerCase() === 'true'
+  );
 }
 
 function readAppletFirebaseConfigFile(): AppletFirebaseConfig {
@@ -113,26 +149,103 @@ export function isFirebaseAuthIamError(err: unknown): boolean {
   );
 }
 
+/**
+ * Resolves Firebase Admin credentials strictly on the server:
+ * - Supports explicit server-only `FIREBASE_CLIENT_EMAIL` + `FIREBASE_PRIVATE_KEY` (never `VITE_*`).
+ * - Fails closed on partial or malformed credentials (never silently falling back to ADC).
+ * - On Vercel runtime (`VERCEL=1`), refuses implicit metadata-server fallback when Admin IAM is
+ *   needed and explicit credentials are absent.
+ * - Preserves native Google Cloud ADC for local `gcloud` ADC and Cloud Run deployments.
+ */
+export function resolveAdminCredentialConfig(
+  env: ServerFirebaseEnvInput = process.env,
+  projectId?: string | null
+): ResolvedAdminCredential {
+  const clientEmail = clean(env.FIREBASE_CLIENT_EMAIL);
+  const rawPrivateKey = clean(env.FIREBASE_PRIVATE_KEY);
+
+  if (clientEmail.length > 0 || rawPrivateKey.length > 0) {
+    if (!clientEmail || !rawPrivateKey) {
+      return {
+        mode: 'invalid',
+        reason:
+          'Incomplete Firebase Admin credentials: both FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY are required together.',
+      };
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clientEmail)) {
+      return {
+        mode: 'invalid',
+        reason: 'Invalid FIREBASE_CLIENT_EMAIL format.',
+      };
+    }
+    const privateKey = rawPrivateKey.replace(/\\n/g, '\n');
+    const hasPkcs8 =
+      privateKey.includes('-----BEGIN PRIVATE KEY-----') &&
+      privateKey.includes('-----END PRIVATE KEY-----');
+    const hasRsa =
+      privateKey.includes('-----BEGIN RSA PRIVATE KEY-----') &&
+      privateKey.includes('-----END RSA PRIVATE KEY-----');
+    if (!hasPkcs8 && !hasRsa) {
+      return {
+        mode: 'invalid',
+        reason: 'Invalid FIREBASE_PRIVATE_KEY format.',
+      };
+    }
+    const cleanProject = clean(projectId ?? undefined);
+    if (!cleanProject) {
+      return {
+        mode: 'invalid',
+        reason: 'FIREBASE_PROJECT_ID is required when using explicit Firebase Admin credentials.',
+      };
+    }
+    return {
+      mode: 'service_account',
+      projectId: cleanProject,
+      clientEmail,
+      privateKey,
+    };
+  }
+
+  if (isVercelRuntime(env) && clean(env.GOOGLE_APPLICATION_CREDENTIALS).length === 0) {
+    return {
+      mode: 'missing_vercel_credentials',
+      reason:
+        'Firebase Admin credentials are not configured on Vercel. Privileged Admin SDK operations fail closed.',
+    };
+  }
+
+  return { mode: 'adc' };
+}
+
 export function resolveServerProjectConfig(
   env: ServerFirebaseEnvInput = process.env,
-  fileConfig: AppletFirebaseConfig = readAppletFirebaseConfigFile()
+  fileConfig?: AppletFirebaseConfig
 ): ResolvedServerFirebaseConfig {
+  const strictMode = isStrictServerFirebaseMode(env);
+  const effectiveFileConfig = strictMode ? {} : (fileConfig ?? readAppletFirebaseConfigFile());
+
   const serverEnvProject = clean(env.FIREBASE_PROJECT_ID);
   const clientEnvProject = clean(env.VITE_FIREBASE_PROJECT_ID);
-  const fileProject = clean(fileConfig.projectId);
+  const fileProject = strictMode ? '' : clean(effectiveFileConfig.projectId);
 
-  // Effective client project includes fallback to firebase-applet-config.json when
-  // VITE_FIREBASE_PROJECT_ID is unset — preventing silent one-sided split-brain configs.
-  const effectiveClientProject = clientEnvProject || fileProject;
+  // In Vercel/production strict mode, NEVER read or fall back to firebase-applet-config.json
+  // and NEVER silently target the legacy omega-safeguard-r2sm5 project.
+  const effectiveClientProject = strictMode
+    ? clientEnvProject
+    : clientEnvProject || fileProject;
   const envProject = serverEnvProject || clientEnvProject;
-  const resolvedProject = envProject || fileProject;
+  const resolvedProject = strictMode ? envProject : envProject || fileProject;
 
   const clientServerProjectMismatch =
     resolvedProject.length > 0 &&
     effectiveClientProject.length > 0 &&
     resolvedProject !== effectiveClientProject;
 
-  if (!resolvedProject || resolvedProject === 'remixed-project-id') {
+  if (
+    !resolvedProject ||
+    resolvedProject === 'remixed-project-id' ||
+    (strictMode && resolvedProject === LEGACY_DEV_FIREBASE_PROJECT_ID)
+  ) {
     return {
       projectId: null,
       effectiveClientProjectId: effectiveClientProject || null,
@@ -142,11 +255,11 @@ export function resolveServerProjectConfig(
     };
   }
 
-  const isExternalOverride = envProject.length > 0 && envProject !== fileProject;
+  const isExternalOverride = strictMode || (envProject.length > 0 && envProject !== fileProject);
   const envDbId = clean(env.FIREBASE_DATABASE_ID) || clean(env.VITE_FIREBASE_DATABASE_ID);
   const resolvedDbId = isExternalOverride
     ? envDbId || '(default)'
-    : envDbId || clean(fileConfig.firestoreDatabaseId) || '(default)';
+    : envDbId || clean(effectiveFileConfig.firestoreDatabaseId) || '(default)';
 
   return {
     projectId: resolvedProject,
@@ -158,27 +271,44 @@ export function resolveServerProjectConfig(
 }
 
 let cachedAdminApp: App | null = null;
-let cachedAdminProjectId: string | null = null;
+let cachedAdminAppKey: string | null = null;
 let cachedAdminDb: Firestore | null = null;
 let cachedAdminDbKey: string | null = null;
 
-export function getFirebaseAdminApp(expectedProjectId?: string): App | null {
-  const { projectId: resolvedProjectId } = resolveServerProjectConfig();
+export function getFirebaseAdminApp(
+  expectedProjectId?: string,
+  env: ServerFirebaseEnvInput = process.env
+): App | null {
+  const { projectId: resolvedProjectId } = resolveServerProjectConfig(env);
   const projectId = expectedProjectId ?? resolvedProjectId;
   if (!projectId) {
     return null;
   }
 
-  if (cachedAdminApp && cachedAdminProjectId === projectId) {
+  const cred = resolveAdminCredentialConfig(env, projectId);
+  if (cred.mode === 'invalid') {
+    throw new AdminIamUnavailableError('getFirebaseAdminApp');
+  }
+  if (cred.mode === 'missing_vercel_credentials' && isAdminIamEnabled(env)) {
+    throw new AdminIamUnavailableError('getFirebaseAdminApp');
+  }
+
+  const credFingerprint =
+    cred.mode === 'service_account'
+      ? `sa-${crypto.createHash('sha256').update(cred.clientEmail).digest('hex').slice(0, 8)}`
+      : 'adc';
+  const cacheKey = `${projectId}:${credFingerprint}`;
+
+  if (cachedAdminApp && cachedAdminAppKey === cacheKey) {
     if (cachedAdminApp.options.projectId === projectId) {
       return cachedAdminApp;
     }
     cachedAdminApp = null;
-    cachedAdminProjectId = null;
+    cachedAdminAppKey = null;
   }
 
-  // Never silently reuse an existing Admin App initialized for a different Firebase project.
-  const dedicatedAppName = `alfa-admin-${projectId}`;
+  // Never silently reuse an existing Admin App initialized for a different project or credential mode.
+  const dedicatedAppName = `alfa-admin-${projectId}-${credFingerprint}`;
   const existingNamed = getApps().find((a) => a.name === dedicatedAppName);
   if (existingNamed) {
     if (existingNamed.options.projectId !== projectId) {
@@ -187,43 +317,66 @@ export function getFirebaseAdminApp(expectedProjectId?: string): App | null {
       );
     }
     cachedAdminApp = existingNamed;
-    cachedAdminProjectId = projectId;
+    cachedAdminAppKey = cacheKey;
     return cachedAdminApp;
   }
 
   const existingDefault = getApps().find((a) => a.name === '[DEFAULT]');
-  if (existingDefault && existingDefault.options.projectId === projectId) {
+  if (
+    cred.mode !== 'service_account' &&
+    existingDefault &&
+    existingDefault.options.projectId === projectId
+  ) {
     cachedAdminApp = existingDefault;
-    cachedAdminProjectId = projectId;
+    cachedAdminAppKey = cacheKey;
     return cachedAdminApp;
   }
 
-  // Initialize a fresh Admin App bound explicitly to `projectId` (named if a different default app exists).
-  const appName = existingDefault ? dedicatedAppName : undefined;
-  cachedAdminApp = appName
-    ? initializeApp({ projectId }, appName)
-    : initializeApp({ projectId });
-  cachedAdminProjectId = projectId;
+  const appOptions =
+    cred.mode === 'service_account'
+      ? {
+          projectId: cred.projectId,
+          credential: cert({
+            projectId: cred.projectId,
+            clientEmail: cred.clientEmail,
+            privateKey: cred.privateKey,
+          }),
+        }
+      : { projectId };
+
+  // Initialize a fresh Admin App bound explicitly to `projectId` (named if a different default app exists
+  // or when binding an explicit service-account credential).
+  const appName = existingDefault || cred.mode === 'service_account' ? dedicatedAppName : undefined;
+  cachedAdminApp = appName ? initializeApp(appOptions, appName) : initializeApp(appOptions);
+  cachedAdminAppKey = cacheKey;
 
   return cachedAdminApp;
 }
 
 /**
- * Returns a Firebase Admin Firestore client ONLY when FIREBASE_ADMIN_IAM_ENABLED=true.
- * Verifies the bound Admin App projectId strictly matches the resolved server project.
- * Fails honestly with AdminIamUnavailableError on Starter Tier projects lacking IAM.
+ * Returns a Firebase Admin Firestore client ONLY when FIREBASE_ADMIN_IAM_ENABLED=true
+ * and valid credentials (service-account env or Cloud Run/local ADC) are available.
+ * Fails closed with AdminIamUnavailableError when unconfigured or on Spark without credentials.
  */
-export function getAdminFirestore(operationName: string): Firestore {
-  if (!isAdminIamEnabled()) {
+export function getAdminFirestore(
+  operationName: string,
+  env: ServerFirebaseEnvInput = process.env
+): Firestore {
+  if (!isAdminIamEnabled(env)) {
     throw new AdminIamUnavailableError(operationName);
   }
 
-  const { projectId, firestoreDatabaseId } = resolveServerProjectConfig();
+  const { projectId, firestoreDatabaseId } = resolveServerProjectConfig(env);
   if (!projectId) {
     throw new Error('FIREBASE_NOT_CONFIGURED');
   }
 
-  const adminApp = getFirebaseAdminApp(projectId);
+  const cred = resolveAdminCredentialConfig(env, projectId);
+  if (cred.mode === 'invalid' || cred.mode === 'missing_vercel_credentials') {
+    throw new AdminIamUnavailableError(operationName);
+  }
+
+  const adminApp = getFirebaseAdminApp(projectId, env);
   if (!adminApp) {
     throw new Error('FIREBASE_NOT_CONFIGURED');
   }
@@ -234,34 +387,79 @@ export function getAdminFirestore(operationName: string): Firestore {
   }
 
   const dbId = firestoreDatabaseId || '(default)';
-  const key = `${projectId}:${dbId}`;
+  const key = `${adminApp.name}:${projectId}:${dbId}`;
 
   if (cachedAdminDb && cachedAdminDbKey === key) {
     return cachedAdminDb;
   }
 
-  cachedAdminDb = dbId !== '(default)' ? getFirestore(adminApp, dbId) : getFirestore(adminApp);
+  if (isVercelRuntime(env)) {
+    try {
+      cachedAdminDb =
+        dbId !== '(default)'
+          ? initializeFirestore(adminApp, { preferRest: true }, dbId)
+          : initializeFirestore(adminApp, { preferRest: true });
+    } catch {
+      cachedAdminDb = dbId !== '(default)' ? getFirestore(adminApp, dbId) : getFirestore(adminApp);
+    }
+  } else {
+    cachedAdminDb = dbId !== '(default)' ? getFirestore(adminApp, dbId) : getFirestore(adminApp);
+  }
+
   cachedAdminDbKey = key;
   return cachedAdminDb;
 }
 
-export function getServerFirebaseStatus() {
-  const resolved = resolveServerProjectConfig();
+export function getServerFirebaseStatus(env: ServerFirebaseEnvInput = process.env) {
+  const resolved = resolveServerProjectConfig(env);
   const configured = Boolean(resolved.projectId);
-  const iamEnabled = isAdminIamEnabled();
+  const iamEnabled = isAdminIamEnabled(env);
+  const cred = resolveAdminCredentialConfig(env, resolved.projectId);
+
+  const adminCredentialMode =
+    cred.mode === 'service_account'
+      ? 'service_account'
+      : cred.mode === 'adc'
+        ? 'adc'
+        : cred.mode === 'invalid'
+          ? 'invalid'
+          : 'unconfigured';
+
+  const adminCredentialsReady =
+    cred.mode === 'service_account' || cred.mode === 'adc';
+
   return {
     configured,
     projectId: resolved.projectId,
     firestoreDatabaseId: resolved.firestoreDatabaseId,
     configSource: resolved.configSource,
     clientServerProjectMismatch: resolved.clientServerProjectMismatch,
-    tokenVerificationAvailable: configured && !resolved.clientServerProjectMismatch,
-    adminIamMode: iamEnabled ? 'USER_OWNED_IAM' : 'CLIENT_SDK_WITH_HARDENED_RULES',
-    ...(iamEnabled ? {} : { requiredIamRoles: [...REQUIRED_ADMIN_IAM_ROLES] }),
+    strictServerMode: isStrictServerFirebaseMode(env),
+    adminCredentialMode,
+    tokenVerificationAvailable:
+      configured &&
+      !resolved.clientServerProjectMismatch &&
+      cred.mode !== 'invalid' &&
+      (!iamEnabled || adminCredentialsReady),
+    adminIamMode:
+      iamEnabled && adminCredentialsReady
+        ? 'USER_OWNED_IAM'
+        : 'CLIENT_SDK_WITH_HARDENED_RULES',
+    ...(iamEnabled && adminCredentialsReady
+      ? {}
+      : { requiredIamRoles: [...REQUIRED_ADMIN_IAM_ROLES] }),
   };
 }
 
 export async function verifyFirebaseIdToken(idToken: string): Promise<DecodedIdToken> {
+  const cred = resolveAdminCredentialConfig(process.env, resolveServerProjectConfig().projectId);
+  if (cred.mode === 'invalid') {
+    throw new AdminIamUnavailableError('verifyFirebaseIdToken');
+  }
+  if (cred.mode === 'missing_vercel_credentials' && isAdminIamEnabled()) {
+    throw new AdminIamUnavailableError('verifyFirebaseIdToken');
+  }
+
   const adminApp = getFirebaseAdminApp();
   if (!adminApp) {
     throw new Error('FIREBASE_NOT_CONFIGURED');
@@ -272,8 +470,8 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<DecodedIdT
     throw new Error('INVALID_TOKEN_FORMAT');
   }
 
-  // When Admin IAM is enabled, pass checkRevoked=true so suspended/revoked sessions
-  // are rejected immediately on the very next API request.
+  // When Admin IAM is enabled (with valid credentials), pass checkRevoked=true so
+  // suspended/revoked sessions are rejected immediately on the very next API request.
   const checkRevoked = isAdminIamEnabled();
   return getAuth(adminApp).verifyIdToken(trimmed, checkRevoked);
 }

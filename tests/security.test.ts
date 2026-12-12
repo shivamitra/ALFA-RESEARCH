@@ -1,8 +1,24 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
 import type { AddressInfo } from 'net';
-import type http from 'http';
+import http from 'http';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import { createApp } from '../server';
+import { createApp, createTerminalErrorHandler, MIN_PROXY_SECRET_LENGTH } from '../server';
+import * as vercelApiEntry from '../api/index';
+import {
+  evaluateApiRequestOrigin,
+  extractVerifiedVercelClientIp,
+  MAX_API_BODY_BYTES,
+  normalizeVercelApiRequestUrl,
+  parseStrictAllowedOrigins,
+  resolveIncomingRequestOrigin,
+  VERCEL_INTERNAL_PATH_PARAM,
+} from '../src/lib/requestSecurity';
 import {
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   canChangeUserRole,
@@ -27,6 +43,7 @@ import {
   BOOTSTRAP_TARGET_PROJECT_ID,
   BootstrapError,
   bootstrapFirstSuperAdminAsAdmin,
+  createSuperAdminBootstrapService,
   type FirstSuperAdminBootstrapDeps,
   type RecoverBootstrapClaimsResult,
 } from '../src/lib/firebaseAdmin';
@@ -1749,4 +1766,1936 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
       }
     });
   });
+
+  describe('6. Phase 2I.3 — Hybrid Vercel Proxy, Cloud Run Origin Protection, CORS & API-Only Security', () => {
+    const TEST_PROXY_SECRET = 'alfa-test-proxy-secret-primary-0123456789abcdef';
+    const TEST_PROXY_SECRET_PREVIOUS = 'alfa-test-proxy-secret-previous-fedcba9876543210';
+
+    async function startServer(appOptions: Parameters<typeof createApp>[0]) {
+      const app = createApp(appOptions);
+      const srv = await new Promise<http.Server>((resolve) => {
+        const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+      });
+      const address = srv.address() as AddressInfo;
+      return {
+        server: srv,
+        baseUrl: `http://127.0.0.1:${address.port}`,
+      };
+    }
+
+    it('rejects direct Cloud Run API access when proxy secret is missing, wrong, or misconfigured (fail-closed) and supports rotation', async () => {
+      // 1. Primary + previous secret rotation
+      const srv = await startServer({
+        requireProxySecret: true,
+        proxySecret: TEST_PROXY_SECRET,
+        proxySecretPrevious: TEST_PROXY_SECRET_PREVIOUS,
+        apiOnlyMode: true,
+        tokenVerifier: async (token) => {
+          const matched = TEST_TOKENS[token];
+          if (!matched) throw new Error('INVALID_TOKEN');
+          return matched;
+        },
+      });
+
+      try {
+        // Missing secret -> 403 FORBIDDEN on every /api/* route (including before JSON parser)
+        const noSecretHealth = await fetch(`${srv.baseUrl}/api/health`);
+        expect(noSecretHealth.status).toBe(403);
+        expect(((await noSecretHealth.json()) as { error: string }).error).toBe('FORBIDDEN');
+        expect(noSecretHealth.headers.get('cache-control')).toBe(
+          'private, no-store, no-cache, must-revalidate'
+        );
+
+        const noSecretMalformed = await fetch(`${srv.baseUrl}/api/enquiries`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{"broken": ',
+        });
+        expect(noSecretMalformed.status).toBe(403);
+        expect(((await noSecretMalformed.json()) as { error: string }).error).toBe('FORBIDDEN');
+
+        const noSecretBootstrap = await fetch(`${srv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+        });
+        expect(noSecretBootstrap.status).toBe(403);
+
+        // Wrong secret (same length & different length) -> 403 FORBIDDEN
+        const wrongSecret = await fetch(`${srv.baseUrl}/api/health`, {
+          headers: { 'X-Alfa-Proxy-Secret': 'x'.repeat(TEST_PROXY_SECRET.length) },
+        });
+        expect(wrongSecret.status).toBe(403);
+
+        const shortWrongSecret = await fetch(`${srv.baseUrl}/api/health`, {
+          headers: { 'X-Alfa-Proxy-Secret': 'short' },
+        });
+        expect(shortWrongSecret.status).toBe(403);
+
+        // Primary secret accepted
+        const okPrimary = await fetch(`${srv.baseUrl}/api/health`, {
+          headers: { 'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET },
+        });
+        expect(okPrimary.status).toBe(200);
+        expect(okPrimary.headers.get('cache-control')).toBe(
+          'private, no-store, no-cache, must-revalidate'
+        );
+        expect(okPrimary.headers.get('vary')).toBe('Authorization, Origin');
+
+        // Previous secret accepted during zero-downtime rotation
+        const okPrevious = await fetch(`${srv.baseUrl}/api/health`, {
+          headers: { 'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET_PREVIOUS },
+        });
+        expect(okPrevious.status).toBe(200);
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+
+      // 2. Fail-closed 503 when requireProxySecret=true but configured secret is missing or too short
+      const misconfiguredSrv = await startServer({
+        requireProxySecret: true,
+        proxySecret: 'too-short-secret',
+        apiOnlyMode: true,
+      });
+      try {
+        expect('too-short-secret'.length).toBeLessThan(MIN_PROXY_SECRET_LENGTH);
+        const res = await fetch(`${misconfiguredSrv.baseUrl}/api/health`, {
+          headers: { 'X-Alfa-Proxy-Secret': 'too-short-secret' },
+        });
+        expect(res.status).toBe(503);
+        expect(((await res.json()) as { error: string }).error).toBe('SERVICE_UNAVAILABLE');
+      } finally {
+        await new Promise<void>((resolve) => misconfiguredSrv.server.close(() => resolve()));
+      }
+    });
+
+    it('exposes minimal /healthz without metadata and enforces apiOnlyMode 404 + noindex on non-API routes', async () => {
+      const srv = await startServer({
+        requireProxySecret: true,
+        proxySecret: TEST_PROXY_SECRET,
+        apiOnlyMode: true,
+      });
+
+      try {
+        // /healthz succeeds without proxy secret and returns ONLY { ok: true }
+        const healthzRes = await fetch(`${srv.baseUrl}/healthz`);
+        expect(healthzRes.status).toBe(200);
+        expect(healthzRes.headers.get('cache-control')).toBe('no-store');
+        expect(healthzRes.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+        const healthzJson = (await healthzRes.json()) as Record<string, unknown>;
+        expect(Object.keys(healthzJson)).toEqual(['ok']);
+        expect(healthzJson.ok).toBe(true);
+
+        // Non-API routes return JSON 404 with noindex header in apiOnlyMode
+        for (const nonApiPath of ['/', '/about', '/admin']) {
+          const res = await fetch(`${srv.baseUrl}${nonApiPath}`);
+          expect(res.status).toBe(404);
+          expect(res.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+          const json = (await res.json()) as { ok: boolean; error: string };
+          expect(json.ok).toBe(false);
+          expect(json.error).toBe('NOT_FOUND');
+        }
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+    });
+
+    it('prevents client-IP spoofing via X-Alfa-Client-Ip unless proxy secret is verified, and isolates verified per-IP rate limits', async () => {
+      const alfaServerConfig = () => ({
+        projectId: BOOTSTRAP_TARGET_PROJECT_ID,
+        effectiveClientProjectId: BOOTSTRAP_TARGET_PROJECT_ID,
+        firestoreDatabaseId: BOOTSTRAP_TARGET_DATABASE_ID,
+        configSource: 'environment' as const,
+        clientServerProjectMismatch: false,
+      });
+
+      // 1. Without proxy verification (requireProxySecret=false), spoofed X-Alfa-Client-Ip is IGNORED
+      const unverifiedSrv = await startServer({
+        requireProxySecret: false,
+        isAdminIamEnabledFn: () => true,
+        resolveServerConfigFn: alfaServerConfig,
+        bootstrapRateLimit: { maxPerIp: 2, maxGlobal: 20, windowMs: 60_000 },
+        tokenVerifier: async () => {
+          throw new Error('INVALID_TOKEN');
+        },
+      });
+      try {
+        const r1 = await fetch(`${unverifiedSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer bad-1', 'X-Alfa-Client-Ip': '198.51.100.1' },
+        });
+        const r2 = await fetch(`${unverifiedSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer bad-2', 'X-Alfa-Client-Ip': '198.51.100.2' },
+        });
+        const r3 = await fetch(`${unverifiedSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer bad-3', 'X-Alfa-Client-Ip': '198.51.100.3' },
+        });
+        expect(r1.status).toBe(401);
+        expect(r2.status).toBe(401);
+        // Must still hit per-IP rate limit on req.ip despite rotating spoofed X-Alfa-Client-Ip
+        expect(r3.status).toBe(429);
+      } finally {
+        await new Promise<void>((resolve) => unverifiedSrv.server.close(() => resolve()));
+      }
+
+      // 2. With verified proxy secret, valid X-Alfa-Client-Ip isolates per-IP buckets; malformed IP falls back to req.ip
+      const verifiedSrv = await startServer({
+        requireProxySecret: true,
+        proxySecret: TEST_PROXY_SECRET,
+        isAdminIamEnabledFn: () => true,
+        resolveServerConfigFn: alfaServerConfig,
+        bootstrapRateLimit: { maxPerIp: 1, maxGlobal: 20, windowMs: 60_000 },
+        tokenVerifier: async () => {
+          throw new Error('INVALID_TOKEN');
+        },
+      });
+      try {
+        const ipA1 = await fetch(`${verifiedSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            'X-Alfa-Client-Ip': '203.0.113.10',
+          },
+        });
+        const ipA2 = await fetch(`${verifiedSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            'X-Alfa-Client-Ip': '203.0.113.10',
+          },
+        });
+        const ipB1 = await fetch(`${verifiedSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            'X-Alfa-Client-Ip': '203.0.113.11',
+          },
+        });
+        const ipv6 = await fetch(`${verifiedSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            'X-Alfa-Client-Ip': '2001:db8::42',
+          },
+        });
+        const malformed1 = await fetch(`${verifiedSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            'X-Alfa-Client-Ip': 'not-a-valid-ip',
+          },
+        });
+        const malformed2 = await fetch(`${verifiedSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            'X-Alfa-Client-Ip': 'another-invalid-ip',
+          },
+        });
+
+        expect(ipA1.status).toBe(401);
+        expect(ipA2.status).toBe(429);
+        expect(ipB1.status).toBe(401);
+        expect(ipv6.status).toBe(401);
+        expect(malformed1.status).toBe(401);
+        // Both malformed IPs fell back to req.ip -> second hits 429
+        expect(malformed2.status).toBe(429);
+      } finally {
+        await new Promise<void>((resolve) => verifiedSrv.server.close(() => resolve()));
+      }
+    });
+
+    it('enforces secondary ALLOWED_ORIGINS CORS policy without ever allowing wildcard or bypassing proxy secret / auth', async () => {
+      const allowedOrigin = 'https://alfa-research.vercel.app';
+      const srv = await startServer({
+        requireProxySecret: true,
+        proxySecret: TEST_PROXY_SECRET,
+        allowedOrigins: [allowedOrigin],
+        tokenVerifier: async (token) => {
+          const matched = TEST_TOKENS[token];
+          if (!matched) throw new Error('INVALID_TOKEN');
+          return matched;
+        },
+      });
+
+      try {
+        // Allowed origin WITHOUT proxy secret is STILL rejected (CORS never replaces proxy secret)
+        const noSecret = await fetch(`${srv.baseUrl}/api/health`, {
+          headers: { Origin: allowedOrigin },
+        });
+        expect(noSecret.status).toBe(403);
+        expect(((await noSecret.json()) as { error: string }).error).toBe('FORBIDDEN');
+
+        // Unlisted origin WITH valid proxy secret is rejected with 403 CORS_ORIGIN_DENIED
+        const unlisted = await fetch(`${srv.baseUrl}/api/health`, {
+          headers: {
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            Origin: 'https://evil-attacker.example',
+          },
+        });
+        expect(unlisted.status).toBe(403);
+        expect(((await unlisted.json()) as { error: string }).error).toBe('CORS_ORIGIN_DENIED');
+        expect(unlisted.headers.get('access-control-allow-origin')).toBeNull();
+
+        // Allowed origin WITH valid proxy secret succeeds and echoes exact origin (never '*')
+        const allowed = await fetch(`${srv.baseUrl}/api/health`, {
+          headers: {
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            Origin: allowedOrigin,
+          },
+        });
+        expect(allowed.status).toBe(200);
+        expect(allowed.headers.get('access-control-allow-origin')).toBe(allowedOrigin);
+
+        // Allowed origin OPTIONS preflight returns 204
+        const preflight = await fetch(`${srv.baseUrl}/api/health`, {
+          method: 'OPTIONS',
+          headers: {
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            Origin: allowedOrigin,
+          },
+        });
+        expect(preflight.status).toBe(204);
+        expect(preflight.headers.get('access-control-allow-origin')).toBe(allowedOrigin);
+
+        // Allowed origin NEVER bypasses Bearer auth on protected routes
+        const protectedNoAuth = await fetch(`${srv.baseUrl}/api/auth/me`, {
+          headers: {
+            'X-Alfa-Proxy-Secret': TEST_PROXY_SECRET,
+            Origin: allowedOrigin,
+          },
+        });
+        expect(protectedNoAuth.status).toBe(401);
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+    });
+
+    it('routes /api/index?__alfa_path=... and direct /api/* requests through Express preserving paths, query params, auth, and 64 KB limits', async () => {
+      const srv = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        trustVercelClientIp: true,
+        enforceOriginProtection: true,
+        normalizeVercelRewritePath: true,
+        allowInsecureLocalhost: true,
+        isAdminIamEnabledFn: () => true,
+        tokenVerifier: async (token) => {
+          const matched = TEST_TOKENS[token];
+          if (!matched) throw new Error('INVALID_TOKEN');
+          return matched;
+        },
+        enquiryWriter: async (input) => ({
+          persisted: true,
+          documentId: `ENQ-VERCEL-${input.email.length}`,
+        }),
+      });
+
+      try {
+        // 1. GET /api/health via Vercel rewrite query parameter
+        const healthRes = await fetch(
+          `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=health`,
+          { method: 'GET' }
+        );
+        expect(healthRes.status).toBe(200);
+        expect(healthRes.headers.get('cache-control')).toBe(
+          'private, no-store, no-cache, must-revalidate'
+        );
+        expect(healthRes.headers.get('vary')).toBe('Authorization, Origin');
+        expect(healthRes.headers.get('x-content-type-options')).toBe('nosniff');
+        const healthBody = (await healthRes.json()) as { ok: boolean; regulatoryStatus: string };
+        expect(healthBody.ok).toBe(true);
+        expect(healthBody.regulatoryStatus).toBe('DEVELOPMENT_EDUCATIONAL');
+
+        // 2. Single trailing slash normalized cleanly (/api/health/)
+        const trailingRes = await fetch(
+          `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=health/`,
+          { method: 'GET' }
+        );
+        expect(trailingRes.status).toBe(200);
+
+        // 3. Authenticated GET /api/auth/me preserves Authorization Bearer header
+        const meRes = await fetch(
+          `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=auth/me`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: 'Bearer token-member',
+            },
+          }
+        );
+        expect(meRes.status).toBe(200);
+        const meJson = (await meRes.json()) as { uid: string; role: string; status: string };
+        expect(meJson.uid).toBe('uid-member-1');
+        expect(meJson.role).toBe('MEMBER');
+        expect(meJson.status).toBe('ACTIVE');
+
+        // 4. POST /api/enquiries works via Vercel rewrite & preserves JSON payload
+        const enqRes = await fetch(
+          `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=enquiries`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Vercel-Forwarded-For': '203.0.113.77',
+            },
+            body: JSON.stringify({
+              fullName: 'Vercel Function User',
+              email: 'vercel-user@example.com',
+              phone: '+91 9876543210',
+              category: 'general_enquiry',
+              subject: 'Serverless Express enquiry check',
+              message:
+                'Verifying that POST JSON payloads traverse /api/index rewrite intact.',
+              consentAccepted: true,
+              elapsedMs: 3000,
+            }),
+          }
+        );
+        expect(enqRes.status).toBe(201);
+        const enqJson = (await enqRes.json()) as { ok: boolean; referenceId: string };
+        expect(enqJson.ok).toBe(true);
+        expect(enqJson.referenceId).toMatch(/^ENQ-/);
+
+        // 5. Malformed JSON returns structured 400 MALFORMED_JSON
+        const malformedRes = await fetch(
+          `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=enquiries`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{"broken": ',
+          }
+        );
+        expect(malformedRes.status).toBe(400);
+        expect(((await malformedRes.json()) as { error: string }).error).toBe('MALFORMED_JSON');
+
+        // 6. Oversized payload (> 64 KB) rejected with 413 PAYLOAD_TOO_LARGE
+        const oversizedRes = await fetch(
+          `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=enquiries`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ data: 'a'.repeat(MAX_API_BODY_BYTES + 128) }),
+          }
+        );
+        expect(oversizedRes.status).toBe(413);
+        expect(((await oversizedRes.json()) as { error: string }).error).toBe('PAYLOAD_TOO_LARGE');
+
+        // 7. Regulated checkout route preserves query params without collision & stays 403 locked
+        const regulatedRes = await fetch(
+          `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=regulated/subscriptions/checkout&plan=equity-cash&path=custom`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer token-member',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ planId: 'equity-cash' }),
+          }
+        );
+        expect(regulatedRes.status).toBe(403);
+        expect(((await regulatedRes.json()) as { error: string }).error).toBe(
+          'REGULATORY_GATE_LOCKED'
+        );
+
+        // 8. Duplicate query params & encoded nested path segments preserved cleanly
+        const dupNormalized = normalizeVercelApiRequestUrl(
+          `/api/index?${VERCEL_INTERNAL_PATH_PARAM}=admin%2Fusers%2Fuid_123%2Frole&tag=a&tag=b&path=nested`
+        );
+        expect(dupNormalized).toEqual({
+          ok: true,
+          normalizedUrl: '/api/admin/users/uid_123/role?tag=a&tag=b&path=nested',
+        });
+
+        // 9. Unsupported HTTP methods -> 405 METHOD_NOT_ALLOWED + Allow header
+        for (const badMethod of ['PROPFIND', 'PURGE', 'MKCOL']) {
+          const methodRes = await fetch(
+            `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=health`,
+            { method: badMethod }
+          );
+          expect(methodRes.status).toBe(405);
+          expect(methodRes.headers.get('allow')).toBe('GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
+          expect(((await methodRes.json()) as { error: string }).error).toBe('METHOD_NOT_ALLOWED');
+        }
+        const traceRes = await new Promise<{ status: number; allow: string | undefined; body: string }>(
+          (resolve, reject) => {
+            const targetUrl = new URL(
+              `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=health`
+            );
+            const req = http.request(
+              {
+                hostname: targetUrl.hostname,
+                port: Number(targetUrl.port),
+                path: `${targetUrl.pathname}${targetUrl.search}`,
+                method: 'TRACE',
+              },
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on('data', (c: Buffer) => chunks.push(c));
+                res.on('end', () =>
+                  resolve({
+                    status: res.statusCode ?? 0,
+                    allow: res.headers.allow,
+                    body: Buffer.concat(chunks).toString('utf8'),
+                  })
+                );
+              }
+            );
+            req.on('error', reject);
+            req.end();
+          }
+        );
+        expect(traceRes.status).toBe(405);
+        expect(traceRes.allow).toBe('GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
+        expect((JSON.parse(traceRes.body) as { error: string }).error).toBe('METHOD_NOT_ALLOWED');
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+    });
+
+    it('blocks path traversal, host overrides, duplicate/empty internal path params, and handler recursion cleanly', async () => {
+      // Bare `/api` (empty `__alfa_path=`) normalizes to `/api` and fails cleanly with 404 NOT_FOUND
+      expect(normalizeVercelApiRequestUrl(`/api/index?${VERCEL_INTERNAL_PATH_PARAM}=`)).toEqual({
+        ok: true,
+        normalizedUrl: '/api',
+      });
+      // Direct `/api/index` without `__alfa_path` returns 404 NOT_FOUND
+      expect(normalizeVercelApiRequestUrl('/api/index')).toMatchObject({
+        ok: false,
+        status: 404,
+        error: 'NOT_FOUND',
+      });
+
+      // Duplicate `__alfa_path` -> 400 INVALID_REQUEST_PATH
+      expect(
+        normalizeVercelApiRequestUrl(
+          `/api/index?${VERCEL_INTERNAL_PATH_PARAM}=health&${VERCEL_INTERNAL_PATH_PARAM}=admin/overview`
+        )
+      ).toMatchObject({ ok: false, status: 400, error: 'INVALID_REQUEST_PATH' });
+
+      // Handler recursion blocked -> 404 NOT_FOUND
+      for (const recursivePath of ['_proxy', 'proxy', 'index', '_proxy/health', 'INDEX/test']) {
+        expect(
+          normalizeVercelApiRequestUrl(`/api/index?${VERCEL_INTERNAL_PATH_PARAM}=${recursivePath}`)
+        ).toMatchObject({ ok: false, status: 404, error: 'NOT_FOUND' });
+      }
+
+      // Path traversal, encoded separators, null bytes, host overrides, malformed encoding -> 400
+      const maliciousPaths = [
+        '..',
+        'admin/../healthz',
+        '%2e%2e/healthz',
+        'admin%252f..%252fhealthz',
+        'admin%255chealthz',
+        'admin%2500health',
+        'admin//overview',
+        '/health',
+        '//evil.example/api/health',
+        'https://evil.example/api/health',
+        'admin@evil.example',
+        'admin\\health',
+        '%25E0%25A4%25A',
+        'health.json',
+      ];
+      for (const badPath of maliciousPaths) {
+        const res = normalizeVercelApiRequestUrl(
+          `/api/index?${VERCEL_INTERNAL_PATH_PARAM}=${badPath}`
+        );
+        expect(res.ok, `Expected rejection for path: ${badPath}`).toBe(false);
+        if (!res.ok) {
+          expect(res.status).toBe(400);
+          expect(res.error).toBe('INVALID_REQUEST_PATH');
+        }
+      }
+
+      // Live server test for path traversal & bare /api
+      const srv = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        normalizeVercelRewritePath: true,
+      });
+      try {
+        const traversalRes = await fetch(
+          `${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=admin/../health`
+        );
+        expect(traversalRes.status).toBe(400);
+        expect(((await traversalRes.json()) as { error: string }).error).toBe(
+          'INVALID_REQUEST_PATH'
+        );
+
+        const bareApiRes = await fetch(`${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=`);
+        expect(bareApiRes.status).toBe(404);
+        expect(((await bareApiRes.json()) as { error: string }).error).toBe('NOT_FOUND');
+
+        const directIndexRes = await fetch(`${srv.baseUrl}/api/index`);
+        expect(directIndexRes.status).toBe(404);
+        expect(((await directIndexRes.json()) as { error: string }).error).toBe('NOT_FOUND');
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+    });
+
+    it('verifies vercel.json targets /api/index.ts, pins maxDuration <= 60s, enforces strict Firebase build flag, SPA fallback, and security headers', () => {
+      const vercelConfigPath = path.resolve(process.cwd(), 'vercel.json');
+      const config = JSON.parse(fs.readFileSync(vercelConfigPath, 'utf8')) as {
+        framework: string;
+        installCommand: string;
+        buildCommand: string;
+        outputDirectory: string;
+        functions?: Record<string, { maxDuration?: number }>;
+        rewrites: Array<{ source: string; destination: string }>;
+        headers: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
+      };
+
+      expect(config.framework).toBe('vite');
+      expect(config.installCommand).toBe('npm ci --legacy-peer-deps');
+      expect(config.buildCommand).toBe('VITE_REQUIRE_EXPLICIT_FIREBASE_CONFIG=true npm run build');
+      expect(config.outputDirectory).toBe('dist');
+
+      const maxDuration = config.functions?.['api/index.ts']?.maxDuration;
+      expect(maxDuration).toBe(30);
+      expect(maxDuration!).toBeLessThanOrEqual(60);
+
+      // Bare /api and /api/:__alfa_path* both route to public /api/index (legacy proxy retired)
+      expect(config.rewrites[0]).toEqual({
+        source: '/api',
+        destination: '/api/index?__alfa_path=',
+      });
+      expect(config.rewrites[1]).toEqual({
+        source: '/api/:__alfa_path*',
+        destination: '/api/index?__alfa_path=:__alfa_path*',
+      });
+      expect(config.rewrites[2].destination).toBe('/index.html');
+      expect(config.rewrites[2].source).toContain('(?!api(?:/|$)');
+
+      const bareApiHeadersRule = config.headers.find((h) => h.source === '/api');
+      expect(bareApiHeadersRule?.headers).toEqual(
+        expect.arrayContaining([
+          { key: 'Cache-Control', value: 'private, no-store, no-cache, must-revalidate' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+        ])
+      );
+
+      const apiHeadersRule = config.headers.find((h) => h.source === '/api/(.*)');
+      expect(apiHeadersRule?.headers).toEqual(
+        expect.arrayContaining([
+          { key: 'Cache-Control', value: 'private, no-store, no-cache, must-revalidate' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+        ])
+      );
+
+      const frontendHeadersRule = config.headers.find(
+        (h) => h.source === '/((?!api(?:/|$)).*)'
+      );
+      expect(frontendHeadersRule?.headers).toEqual(
+        expect.arrayContaining([
+          { key: 'Cross-Origin-Opener-Policy', value: 'same-origin-allow-popups' },
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+        ])
+      );
+    });
+  });
+
+  describe('7. Phase 2J.3 — Vercel Express Hardening, Origin Protection, Serverless Rate Limiting & Bootstrap Concurrency', () => {
+    async function startServer(appOptions: Parameters<typeof createApp>[0]) {
+      const app = createApp(appOptions);
+      const srv = await new Promise<http.Server>((resolve) => {
+        const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+      });
+      const address = srv.address() as AddressInfo;
+      return {
+        server: srv,
+        baseUrl: `http://127.0.0.1:${address.port}`,
+      };
+    }
+
+    it('enforces single /api/index.ts Express default export, retires legacy proxy files, and runs live HTTP routes from vercelApiEntry.default', async () => {
+      const rootDir = process.cwd();
+      const vercelConfig = JSON.parse(
+        fs.readFileSync(path.resolve(rootDir, 'vercel.json'), 'utf8')
+      ) as { rewrites: Array<{ source: string; destination: string }> };
+
+      // Legacy proxy files MUST NOT exist in the Vercel-only architecture
+      expect(fs.existsSync(path.resolve(rootDir, 'api/_proxy.ts'))).toBe(false);
+      expect(fs.existsSync(path.resolve(rootDir, 'api/proxy.ts'))).toBe(false);
+      expect(fs.existsSync(path.resolve(rootDir, 'api/_proxyCore.ts'))).toBe(false);
+      // Single /api/index.ts Express entrypoint MUST exist
+      expect(fs.existsSync(path.resolve(rootDir, 'api/index.ts'))).toBe(true);
+
+      const apiRewrites = vercelConfig.rewrites.filter((r) => r.source.startsWith('/api'));
+      expect(apiRewrites.length).toBeGreaterThanOrEqual(2);
+      for (const rule of apiRewrites) {
+        const destPath = rule.destination.split('?')[0];
+        expect(destPath).toBe('/api/index');
+        expect(fs.existsSync(path.resolve(rootDir, `.${destPath}.ts`))).toBe(true);
+      }
+
+      // Single default Express function export without calling app.listen()
+      expect(Object.keys(vercelApiEntry)).toEqual(['default']);
+      expect(typeof vercelApiEntry.default).toBe('function');
+
+      const indexSource = fs.readFileSync(path.resolve(rootDir, 'api/index.ts'), 'utf8');
+      const codeWithoutComments = indexSource
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/.*$/gm, '');
+      expect(codeWithoutComments).not.toMatch(/\.listen\(/);
+      expect(indexSource).toContain("from '../server.js'");
+
+      // Mount vercelApiEntry.default directly in an ephemeral Node HTTP server to verify live Express init
+      const directHttpSrv = await new Promise<http.Server>((resolve) => {
+        const instance = (
+          vercelApiEntry.default as unknown as {
+            listen: (port: number, host: string, cb: () => void) => http.Server;
+          }
+        ).listen(0, '127.0.0.1', () => resolve(instance));
+      });
+      const baseUrl = `http://127.0.0.1:${(directHttpSrv.address() as AddressInfo).port}`;
+      try {
+        const resHealth = await fetch(`${baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=health`);
+        expect(resHealth.status).toBe(200);
+        const bodyHealth = (await resHealth.json()) as {
+          ok: boolean;
+          regulatoryStatus: string;
+          firebase?: unknown;
+        };
+        expect(bodyHealth).toEqual({
+          ok: true,
+          regulatoryStatus: 'DEVELOPMENT_EDUCATIONAL',
+        });
+
+        const resRoot = await fetch(`${baseUrl}/`);
+        expect(resRoot.status).toBe(404);
+        expect(resRoot.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+      } finally {
+        await new Promise<void>((resolve) => directHttpSrv.close(() => resolve()));
+      }
+
+      // SPA fallback regex MUST NOT match bare /api or /api/health
+      const spaRule = vercelConfig.rewrites.find((r) => r.destination === '/index.html');
+      expect(spaRule).toBeDefined();
+      const spaRegex = new RegExp(`^${spaRule!.source}$`);
+      expect(spaRegex.test('/api')).toBe(false);
+      expect(spaRegex.test('/api/health')).toBe(false);
+      expect(spaRegex.test('/api/index')).toBe(false);
+      expect(spaRegex.test('/about')).toBe(true);
+      expect(spaRegex.test('/admin/users')).toBe(true);
+    });
+
+    it('enforces 64 KB payload limits on both raw stream and pre-parsed req.body runtimes, plus terminal JSON errors without HTML/stack leaks', async () => {
+      const srv = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+      });
+
+      try {
+        const bigPayload = JSON.stringify({ data: 'x'.repeat(70 * 1024) });
+        const tooLargeRes = await fetch(`${srv.baseUrl}/api/enquiries`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bigPayload,
+        });
+        expect(tooLargeRes.status).toBe(413);
+        expect(tooLargeRes.headers.get('content-type')).toContain('application/json');
+        expect(tooLargeRes.headers.get('cache-control')).toBe(
+          'private, no-store, no-cache, must-revalidate'
+        );
+        const tooLargeText = await tooLargeRes.text();
+        expect(tooLargeText).not.toContain('<!DOCTYPE');
+        expect(tooLargeText).not.toContain('PayloadTooLargeError');
+        expect(JSON.parse(tooLargeText)).toMatchObject({ ok: false, error: 'PAYLOAD_TOO_LARGE' });
+
+        const badEncRes = await fetch(`${srv.baseUrl}/api/enquiries`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Encoding': 'x-unsupported-codec',
+          },
+          body: '{}',
+        });
+        expect(badEncRes.status).toBe(415);
+        expect(((await badEncRes.json()) as { error: string }).error).toBe(
+          'UNSUPPORTED_MEDIA_TYPE'
+        );
+
+        const badJsonRes = await fetch(`${srv.baseUrl}/api/enquiries`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{"broken":',
+        });
+        expect(badJsonRes.status).toBe(400);
+        expect(((await badJsonRes.json()) as { error: string }).error).toBe('MALFORMED_JSON');
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+
+      // Pre-parsed req.body size enforcement (emulates serverless wrappers injecting req.body before Express)
+      const expressMod = await import('express');
+      const outer = expressMod.default();
+      outer.use((req, _res, next) => {
+        if (req.headers['x-inject-large-preparsed'] === '1') {
+          (req as unknown as { body: unknown }).body = { data: 'z'.repeat(70 * 1024) };
+        }
+        next();
+      });
+      outer.use(createApp({ apiOnlyMode: true, requireProxySecret: false }));
+      const outerSrv = await new Promise<http.Server>((resolve) => {
+        const inst = outer.listen(0, '127.0.0.1', () => resolve(inst));
+      });
+      try {
+        const preParsedRes = await fetch(
+          `http://127.0.0.1:${(outerSrv.address() as AddressInfo).port}/api/enquiries`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-inject-large-preparsed': '1',
+            },
+            body: '{}',
+          }
+        );
+        expect(preParsedRes.status).toBe(413);
+        expect(((await preParsedRes.json()) as { error: string }).error).toBe('PAYLOAD_TOO_LARGE');
+      } finally {
+        await new Promise<void>((resolve) => outerSrv.close(() => resolve()));
+      }
+
+      // Unit verification of terminal error handler
+      const handler = createTerminalErrorHandler();
+      const makeMockRes = (headersSent = false) => {
+        const headers: Record<string, string> = {};
+        let statusCode = 200;
+        let payload: unknown = null;
+        return {
+          headersSent,
+          setHeader: (k: string, v: string) => {
+            headers[k.toLowerCase()] = v;
+          },
+          status: (s: number) => {
+            statusCode = s;
+            return {
+              json: (body: unknown) => {
+                payload = body;
+              },
+            };
+          },
+          getResult: () => ({ statusCode, headers, payload }),
+        };
+      };
+
+      const abortedRes = makeMockRes();
+      handler(
+        Object.assign(new Error('request aborted'), { type: 'request.aborted' }),
+        {} as never,
+        abortedRes as never,
+        (() => {}) as never
+      );
+      expect(abortedRes.getResult().statusCode).toBe(400);
+      expect(abortedRes.getResult().payload).toMatchObject({ ok: false, error: 'REQUEST_ABORTED' });
+
+      const internalRes = makeMockRes();
+      handler(
+        Object.assign(new Error('DB_SECRET=super-secret-value at /app/server.ts:99'), {
+          status: 999,
+        }),
+        {} as never,
+        internalRes as never,
+        (() => {}) as never
+      );
+      expect(internalRes.getResult().statusCode).toBe(500);
+      expect(JSON.stringify(internalRes.getResult().payload)).not.toContain('super-secret-value');
+      expect(internalRes.getResult().payload).toMatchObject({ ok: false, error: 'INTERNAL_ERROR' });
+
+      let delegatedErr: unknown = null;
+      const sentRes = makeMockRes(true);
+      const errObj = new Error('late-failure');
+      handler(errObj, {} as never, sentRes as never, ((e?: unknown) => {
+        delegatedErr = e;
+      }) as never);
+      expect(delegatedErr).toBe(errObj);
+    });
+
+    it('enforces strict same-origin validation for Vercel Preview & Production while rejecting cross-origin/malformed Origin requests before auth/handlers', async () => {
+      const prodHost = 'alfa-research.vercel.app';
+      const previewHost = 'alfa-research-git-feature-2j3-team.vercel.app';
+      const prodOrigin = `https://${prodHost}`;
+      const previewOrigin = `https://${previewHost}`;
+      const approvedCrossOrigin = 'https://partner.alfaresearch.in';
+
+      const srv = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        enforceOriginProtection: true,
+        allowInsecureLocalhost: true,
+        allowedOrigins: [approvedCrossOrigin],
+        tokenVerifier: async (token) => {
+          const matched = TEST_TOKENS[token];
+          if (!matched) throw new Error('INVALID_TOKEN');
+          return matched;
+        },
+        enquiryWriter: async () => ({ persisted: true, documentId: 'ENQ-ORIGIN-OK' }),
+      });
+
+      const validEnquiryBody = JSON.stringify({
+        fullName: 'Origin Tester',
+        email: 'origin@example.com',
+        phone: '+91 9876543210',
+        category: 'general_enquiry',
+        subject: 'Same-origin verification',
+        message: 'Testing same-origin Preview & Production POST directly to /api/index Express.',
+        consentAccepted: true,
+        elapsedMs: 3500,
+      });
+
+      try {
+        // 1. Dynamic Vercel Preview same-origin POST succeeds without Access-Control-Allow-Origin wildcard
+        const previewPost = await fetch(`${srv.baseUrl}/api/enquiries`, {
+          method: 'POST',
+          headers: {
+            Origin: previewOrigin,
+            'X-Forwarded-Host': previewHost,
+            'X-Forwarded-Proto': 'https',
+            'Content-Type': 'application/json',
+          },
+          body: validEnquiryBody,
+        });
+        expect(previewPost.status).toBe(201);
+        expect(previewPost.headers.get('access-control-allow-origin')).toBeNull();
+
+        // 2. Production same-origin POST succeeds
+        const prodPost = await fetch(`${srv.baseUrl}/api/enquiries`, {
+          method: 'POST',
+          headers: {
+            Origin: prodOrigin,
+            'X-Forwarded-Host': prodHost,
+            'X-Forwarded-Proto': 'https',
+            'Content-Type': 'application/json',
+          },
+          body: validEnquiryBody,
+        });
+        expect(prodPost.status).toBe(201);
+
+        // 3. Spoofed/malformed Origin denied with 403 CORS_ORIGIN_DENIED
+        for (const badOrigin of ['null', 'javascript:alert(1)', 'https://evil.example/path']) {
+          const res = await fetch(`${srv.baseUrl}/api/health`, {
+            method: 'GET',
+            headers: {
+              Origin: badOrigin,
+              'X-Forwarded-Host': prodHost,
+              'X-Forwarded-Proto': 'https',
+            },
+          });
+          expect(res.status).toBe(403);
+          expect(((await res.json()) as { error: string }).error).toBe('CORS_ORIGIN_DENIED');
+          expect(res.headers.get('access-control-allow-origin')).toBeNull();
+        }
+
+        // 4. Unapproved cross-origin denied with 403 CORS_ORIGIN_DENIED
+        const unapprovedCross = await fetch(`${srv.baseUrl}/api/health`, {
+          method: 'GET',
+          headers: {
+            Origin: 'https://untrusted-site.example',
+            'X-Forwarded-Host': prodHost,
+            'X-Forwarded-Proto': 'https',
+          },
+        });
+        expect(unapprovedCross.status).toBe(403);
+        expect(((await unapprovedCross.json()) as { error: string }).error).toBe(
+          'CORS_ORIGIN_DENIED'
+        );
+        expect(unapprovedCross.headers.get('access-control-allow-origin')).toBeNull();
+
+        // 5. Explicit allowlisted cross-origin succeeds, preserves ACAO on business 403 (REGULATORY_GATE_LOCKED), never '*'
+        const approvedGet = await fetch(`${srv.baseUrl}/api/health`, {
+          method: 'GET',
+          headers: {
+            Origin: approvedCrossOrigin,
+            'X-Forwarded-Host': prodHost,
+            'X-Forwarded-Proto': 'https',
+          },
+        });
+        expect(approvedGet.status).toBe(200);
+        expect(approvedGet.headers.get('access-control-allow-origin')).toBe(approvedCrossOrigin);
+
+        const approvedOptions = await fetch(`${srv.baseUrl}/api/health`, {
+          method: 'OPTIONS',
+          headers: {
+            Origin: approvedCrossOrigin,
+            'X-Forwarded-Host': prodHost,
+            'X-Forwarded-Proto': 'https',
+          },
+        });
+        expect(approvedOptions.status).toBe(204);
+        expect(approvedOptions.headers.get('access-control-allow-origin')).toBe(approvedCrossOrigin);
+        expect(approvedOptions.headers.get('access-control-allow-headers')).toBe(
+          'Authorization, Content-Type'
+        );
+
+        const lockedBusinessRes = await fetch(`${srv.baseUrl}/api/regulated/subscriptions/checkout`, {
+          method: 'POST',
+          headers: {
+            Origin: approvedCrossOrigin,
+            'X-Forwarded-Host': prodHost,
+            'X-Forwarded-Proto': 'https',
+            Authorization: 'Bearer token-member',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ planId: 'equity-cash' }),
+        });
+        expect(lockedBusinessRes.status).toBe(403);
+        expect(((await lockedBusinessRes.json()) as { error: string }).error).toBe(
+          'REGULATORY_GATE_LOCKED'
+        );
+        expect(lockedBusinessRes.headers.get('access-control-allow-origin')).toBe(
+          approvedCrossOrigin
+        );
+
+        // 6. Helper unit validation: wildcard '*' is rejected cleanly
+        expect(parseStrictAllowedOrigins('*,https://evil.example/*,https://app.alfaresearch.in')).toEqual([
+          'https://app.alfaresearch.in',
+        ]);
+        expect(
+          resolveIncomingRequestOrigin({
+            'x-forwarded-host': 'alfa-research.vercel.app',
+            'x-forwarded-proto': 'http',
+          })
+        ).toBeNull();
+        expect(
+          evaluateApiRequestOrigin({
+            rawOriginHeader: 'https://alfa-research.vercel.app',
+            incomingOrigin: 'https://alfa-research.vercel.app',
+            allowedOrigins: [],
+          })
+        ).toEqual({ allowed: true, isSameOrigin: true, corsOrigin: null });
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+    });
+
+    it('extracts right-most verified Vercel client IP, ignores x-forwarded-for, and fails closed on malformed right-most hops', async () => {
+      // Multi-hop chain: right-most IP wins over left-most spoofed IP
+      expect(
+        extractVerifiedVercelClientIp(
+          new Headers({ 'x-vercel-forwarded-for': '198.51.100.1, 203.0.113.99' })
+        )
+      ).toBe('203.0.113.99');
+
+      // Malformed right-most hop MUST fail closed to null (never walk left into spoofed value)
+      expect(
+        extractVerifiedVercelClientIp(
+          new Headers({ 'x-vercel-forwarded-for': '203.0.113.99, not-an-ip' })
+        )
+      ).toBeNull();
+
+      // IPv6 valid, bracketed/port/garbage rejected
+      expect(
+        extractVerifiedVercelClientIp(new Headers({ 'x-vercel-forwarded-for': '2001:db8::cafe' }))
+      ).toBe('2001:db8::cafe');
+      expect(
+        extractVerifiedVercelClientIp(new Headers({ 'x-vercel-forwarded-for': '[2001:db8::1]:443' }))
+      ).toBeNull();
+      expect(
+        extractVerifiedVercelClientIp(new Headers({ 'x-vercel-forwarded-for': '203.0.113.10:8080' }))
+      ).toBeNull();
+
+      // Fallback to x-real-ip ONLY when x-vercel-forwarded-for is absent
+      expect(extractVerifiedVercelClientIp(new Headers({ 'x-real-ip': '198.51.100.77' }))).toBe(
+        '198.51.100.77'
+      );
+      expect(
+        extractVerifiedVercelClientIp(
+          new Headers({
+            'x-vercel-forwarded-for': 'garbage-value',
+            'x-real-ip': '198.51.100.77',
+          })
+        )
+      ).toBeNull();
+
+      // Generic x-forwarded-for is strictly ignored by extractor
+      expect(
+        extractVerifiedVercelClientIp(new Headers({ 'x-forwarded-for': '203.0.113.55' }))
+      ).toBeNull();
+      expect(extractVerifiedVercelClientIp(new Headers())).toBeNull();
+
+      // Integrated live test with trustVercelClientIp=true
+      const srv = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        trustVercelClientIp: true,
+        isAdminIamEnabledFn: () => true,
+        resolveServerConfigFn: () => ({
+          projectId: BOOTSTRAP_TARGET_PROJECT_ID,
+          effectiveClientProjectId: BOOTSTRAP_TARGET_PROJECT_ID,
+          firestoreDatabaseId: BOOTSTRAP_TARGET_DATABASE_ID,
+          configSource: 'environment',
+          clientServerProjectMismatch: false,
+        }),
+        bootstrapRateLimit: { maxPerIp: 1, maxGlobal: 20, windowMs: 60_000 },
+        tokenVerifier: async () => {
+          throw new Error('INVALID_TOKEN');
+        },
+      });
+      try {
+        const ip1a = await fetch(`${srv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'x-vercel-forwarded-for': '198.51.100.1, 203.0.113.10',
+          },
+        });
+        const ip1b = await fetch(`${srv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'x-vercel-forwarded-for': '198.51.100.99, 203.0.113.10',
+          },
+        });
+        const ip2a = await fetch(`${srv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'x-vercel-forwarded-for': '203.0.113.11',
+          },
+        });
+        expect(ip1a.status).toBe(401);
+        expect(ip1b.status).toBe(429);
+        expect(ip2a.status).toBe(401);
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+    });
+
+    it('minimizes unauthenticated /api/health in production/apiOnlyMode while isolating per-instance serverless rate limits vs external WAF/store hooks', async () => {
+      // 1. Two independent createApp() serverless instances do NOT share in-memory rate limits,
+      //    while externalRateLimitCheck enforces cross-instance fail-closed limits
+      const sharedExternalCounts = new Map<string, number>();
+      const externalLimiter = async ({
+        route,
+        clientIp,
+      }: {
+        route: 'enquiries' | 'bootstrap' | 'recover_claims';
+        clientIp: string;
+      }) => {
+        const key = `${route}:${clientIp}`;
+        const next = (sharedExternalCounts.get(key) ?? 0) + 1;
+        sharedExternalCounts.set(key, next);
+        return next <= 3 ? { allowed: true } : { allowed: false, status: 429 as const };
+      };
+
+      const instanceA = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        rateLimitMaxRequests: 2,
+        rateLimitWindowMs: 60_000,
+        enquiryWriter: async () => ({ persisted: true, documentId: 'ENQ-A' }),
+      });
+      const instanceB = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        rateLimitMaxRequests: 2,
+        rateLimitWindowMs: 60_000,
+        enquiryWriter: async () => ({ persisted: true, documentId: 'ENQ-B' }),
+      });
+
+      const validBody = JSON.stringify({
+        fullName: 'Serverless Rate Tester',
+        email: 'rate@example.com',
+        phone: '+91 9876543210',
+        category: 'general_enquiry',
+        subject: 'Rate limit isolation check',
+        message: 'Testing per-instance serverless rate limiter bounds honestly.',
+        consentAccepted: true,
+        elapsedMs: 3000,
+      });
+
+      try {
+        // Exhaust instanceA (max 2 -> 3rd returns 429)
+        expect(
+          (
+            await fetch(`${instanceA.baseUrl}/api/enquiries`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: validBody,
+            })
+          ).status
+        ).toBe(201);
+        expect(
+          (
+            await fetch(`${instanceA.baseUrl}/api/enquiries`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: validBody,
+            })
+          ).status
+        ).toBe(201);
+        expect(
+          (
+            await fetch(`${instanceA.baseUrl}/api/enquiries`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: validBody,
+            })
+          ).status
+        ).toBe(429);
+
+        // Fresh instanceB starts with an empty Map -> NOT blocked (proves in-memory Maps are per-instance)
+        expect(
+          (
+            await fetch(`${instanceB.baseUrl}/api/enquiries`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: validBody,
+            })
+          ).status
+        ).toBe(201);
+
+        // Minimized /api/health hides internal Firebase metadata, while authenticated admin retains diagnostics
+        const healthRes = await fetch(`${instanceA.baseUrl}/api/health`);
+        expect(healthRes.status).toBe(200);
+        expect(await healthRes.json()).toEqual({
+          ok: true,
+          regulatoryStatus: 'DEVELOPMENT_EDUCATIONAL',
+        });
+      } finally {
+        await new Promise<void>((resolve) => instanceA.server.close(() => resolve()));
+        await new Promise<void>((resolve) => instanceB.server.close(() => resolve()));
+      }
+
+      // With externalRateLimitCheck hook, two separate instances share global quota & fail closed if external check throws
+      const extA = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        trustVercelClientIp: true,
+        rateLimitMaxRequests: 10,
+        externalRateLimitCheck: externalLimiter,
+        enquiryWriter: async () => ({ persisted: true, documentId: 'ENQ-EXT-A' }),
+      });
+      const extB = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        trustVercelClientIp: true,
+        rateLimitMaxRequests: 10,
+        externalRateLimitCheck: externalLimiter,
+        enquiryWriter: async () => ({ persisted: true, documentId: 'ENQ-EXT-B' }),
+      });
+      const brokenExt = await startServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        externalRateLimitCheck: async () => {
+          throw new Error('WAF_OR_REDIS_UNREACHABLE');
+        },
+      });
+      try {
+        for (const srvTarget of [extA, extB, extA]) {
+          const okRes = await fetch(`${srvTarget.baseUrl}/api/enquiries`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Vercel-Forwarded-For': '198.51.100.88',
+            },
+            body: validBody,
+          });
+          expect(okRes.status).toBe(201);
+        }
+        // 4th request hits extB but shared external limiter enforces 429 across instances
+        const blockedAcrossInstances = await fetch(`${extB.baseUrl}/api/enquiries`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Vercel-Forwarded-For': '198.51.100.88',
+          },
+          body: validBody,
+        });
+        expect(blockedAcrossInstances.status).toBe(429);
+
+        // Fail-closed 503 if external rate-limit check errors
+        const errRes = await fetch(`${brokenExt.baseUrl}/api/enquiries`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: validBody,
+        });
+        expect(errRes.status).toBe(503);
+        expect(((await errRes.json()) as { error: string }).error).toBe('RATE_LIMITER_UNAVAILABLE');
+      } finally {
+        await new Promise<void>((resolve) => extA.server.close(() => resolve()));
+        await new Promise<void>((resolve) => extB.server.close(() => resolve()));
+        await new Promise<void>((resolve) => brokenExt.server.close(() => resolve()));
+      }
+    });
+
+    it('enforces atomic bootstrap concurrency across two independent serverless app instances sharing transactional Firestore state', async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const token = makeDecodedToken({
+        uid: 'uid-saurav-concurrent',
+        email: BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
+        email_verified: true,
+        aud: BOOTSTRAP_TARGET_PROJECT_ID,
+        iss: `https://securetoken.google.com/${BOOTSTRAP_TARGET_PROJECT_ID}`,
+        auth_time: now - 10,
+        firebase: { identities: { 'google.com': ['g-123'] }, sign_in_provider: 'google.com' },
+      });
+
+      let txLock = false;
+      let txCommits = 0;
+      let retired = false;
+      const users = new Map<string, { role: UserRole; status: AccountStatus; email: string }>();
+      const claims = new Map<string, Record<string, unknown>>();
+      const auditLogs: Array<{ id: string }> = [];
+
+      const sharedDeps: FirstSuperAdminBootstrapDeps = {
+        isIamEnabled: () => true,
+        resolveServerConfig: () => ({
+          projectId: BOOTSTRAP_TARGET_PROJECT_ID,
+          effectiveClientProjectId: BOOTSTRAP_TARGET_PROJECT_ID,
+          firestoreDatabaseId: BOOTSTRAP_TARGET_DATABASE_ID,
+          configSource: 'environment',
+          clientServerProjectMismatch: false,
+        }),
+        verifyAuthUser: async () => ({
+          disabled: false,
+          emailVerified: true,
+          email: BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
+          displayName: 'Saurav Founder',
+          hasGoogleProvider: true,
+          googleProviderEmail: BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
+        }),
+        runBootstrapTransaction: async ({ uid, email, auditLogId }) => {
+          if (txLock) {
+            throw new BootstrapError(
+              'BOOTSTRAP_CONCURRENT_REQUEST',
+              409,
+              'Super Admin bootstrap aborted due to concurrent Firestore transaction conflict.'
+            );
+          }
+          txLock = true;
+          try {
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            if (retired || users.size > 0) {
+              throw new BootstrapError(
+                'BOOTSTRAP_ALREADY_RETIRED',
+                409,
+                'Super Admin bootstrap has already completed.'
+              );
+            }
+            retired = true;
+            users.set(uid, { role: 'SUPER_ADMIN', status: 'ACTIVE', email });
+            txCommits += 1;
+            auditLogs.push({ id: auditLogId });
+          } finally {
+            txLock = false;
+          }
+        },
+        setCustomClaims: async (uid, customClaims) => {
+          claims.set(uid, customClaims);
+        },
+      };
+
+      const makeInstance = () => {
+        const service = createSuperAdminBootstrapService();
+        return startServer({
+          apiOnlyMode: true,
+          requireProxySecret: false,
+          isAdminIamEnabledFn: () => true,
+          resolveServerConfigFn: sharedDeps.resolveServerConfig,
+          tokenVerifier: async (t) => {
+            if (t !== 'tok-saurav') throw new Error('INVALID_TOKEN');
+            return token;
+          },
+          bootstrapSuperAdminHandler: (decoded) =>
+            service.bootstrapFirstSuperAdmin(decoded, sharedDeps),
+        });
+      };
+
+      const srvA = await makeInstance();
+      const srvB = await makeInstance();
+      try {
+        const [resA, resB] = await Promise.all([
+          fetch(`${srvA.baseUrl}/api/admin/bootstrap-super-admin`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer tok-saurav' },
+          }),
+          fetch(`${srvB.baseUrl}/api/admin/bootstrap-super-admin`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer tok-saurav' },
+          }),
+        ]);
+        const statuses = [resA.status, resB.status].sort();
+        expect(statuses).toEqual([201, 409]);
+        expect(txCommits).toBe(1);
+        expect(users.size).toBe(1);
+        expect(retired).toBe(true);
+        expect(claims.get('uid-saurav-concurrent')).toEqual({
+          role: 'SUPER_ADMIN',
+          accountStatus: 'ACTIVE',
+        });
+      } finally {
+        await new Promise<void>((resolve) => srvA.server.close(() => resolve()));
+        await new Promise<void>((resolve) => srvB.server.close(() => resolve()));
+      }
+    });
+  });
+
+  describe('8. Phase 2J.3 — Native Node 22 ESM Execution & Serverless Readiness Verification', () => {
+    it('enforces explicit .js relative imports across /api/index.ts & server.ts and executes cleanly in native Node.js 22 ESM', async () => {
+      const rootDir = process.cwd();
+      const entryPath = path.resolve(rootDir, 'api/index.ts');
+      const indexSource = fs.readFileSync(entryPath, 'utf8');
+
+      // 1. Explicit .js relative specifier & single default Express export
+      expect(indexSource).toContain("from '../server.js'");
+      expect(indexSource).not.toMatch(/from\s+['"]\.\.\/server['"]/);
+      expect(Object.keys(vercelApiEntry)).toEqual(['default']);
+      expect(typeof vercelApiEntry.default).toBe('function');
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alfa-2j3-esm-'));
+      try {
+        // 2. Verify independent bundling of /api/index.ts with esbuild Node22 ESM succeeds cleanly
+        const bundleOut = path.join(tmpDir, 'bundled-api-index.mjs');
+        const bundleResult = await esbuild.build({
+          entryPoints: [entryPath],
+          bundle: true,
+          platform: 'node',
+          target: 'node22',
+          format: 'esm',
+          packages: 'external',
+          metafile: true,
+          outfile: bundleOut,
+        });
+        const externalPkgs = [
+          ...new Set(
+            Object.values(bundleResult.metafile.outputs)[0].imports.map((i) => i.path)
+          ),
+        ];
+        expect(externalPkgs).toContain('express');
+        expect(externalPkgs).toContain('zod');
+        expect(externalPkgs).toContain('firebase-admin/app');
+        expect(externalPkgs).not.toContain('react');
+        expect(externalPkgs).not.toContain('react-dom');
+        expect(externalPkgs).not.toContain('lightweight-charts');
+        expect(externalPkgs).not.toContain('firebase/firestore');
+
+        // 3. Verify TRUE native Node.js 22 ESM unbundled execution (bundle: false + node_modules symlink)
+        fs.writeFileSync(
+          path.join(tmpDir, 'package.json'),
+          JSON.stringify({ type: 'module' }),
+          'utf8'
+        );
+        fs.symlinkSync(
+          path.resolve(rootDir, 'node_modules'),
+          path.join(tmpDir, 'node_modules'),
+          'dir'
+        );
+
+        const tsSources = [
+          entryPath,
+          path.resolve(rootDir, 'server.ts'),
+          path.resolve(rootDir, 'src/lib/requestSecurity.ts'),
+          path.resolve(rootDir, 'src/lib/firebaseAdmin.ts'),
+          path.resolve(rootDir, 'src/middleware/authMiddleware.ts'),
+          path.resolve(rootDir, 'src/middleware/roleMiddleware.ts'),
+          path.resolve(rootDir, 'src/services/complianceService.ts'),
+          path.resolve(rootDir, 'src/config/rbac.ts'),
+          path.resolve(rootDir, 'src/types/domain.ts'),
+        ];
+
+        await esbuild.build({
+          entryPoints: tsSources,
+          outbase: rootDir,
+          bundle: false,
+          platform: 'node',
+          target: 'node22',
+          format: 'esm',
+          outdir: tmpDir,
+        });
+
+        const compiledIndexUrl = pathToFileURL(path.join(tmpDir, 'api/index.js')).href;
+        const nodeProbe = execFileSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `
+              import http from 'node:http';
+              const mod = await import(${JSON.stringify(compiledIndexUrl)});
+              const keys = Object.keys(mod);
+              const srv = http.createServer(mod.default);
+              await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+              const port = srv.address().port;
+              const hRes = await fetch('http://127.0.0.1:' + port + '/api/index?__alfa_path=health');
+              const hJson = await hRes.json();
+              const bRes = await fetch('http://127.0.0.1:' + port + '/api/index?__alfa_path=admin/bootstrap-super-admin', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer fake-token' }
+              });
+              const bJson = await bRes.json();
+              await new Promise((r) => srv.close(r));
+              console.log(JSON.stringify({
+                keys,
+                isFn: typeof mod.default === 'function',
+                healthStatus: hRes.status,
+                healthOk: hJson.ok,
+                bootStatus: bRes.status,
+                bootError: bJson.error
+              }));
+            `,
+          ],
+          {
+            env: {
+              PATH: process.env.PATH,
+              VERCEL: '1',
+              NODE_ENV: 'production',
+              FIREBASE_PROJECT_ID: 'alfa-research',
+              VITE_FIREBASE_PROJECT_ID: 'alfa-research',
+              FIREBASE_ADMIN_IAM_ENABLED: 'true',
+            },
+            encoding: 'utf8',
+          }
+        );
+
+        const probeResult = JSON.parse(nodeProbe.trim()) as {
+          keys: string[];
+          isFn: boolean;
+          healthStatus: number;
+          healthOk: boolean;
+          bootStatus: number;
+          bootError: string;
+        };
+        expect(probeResult).toEqual({
+          keys: ['default'],
+          isFn: true,
+          healthStatus: 200,
+          healthOk: true,
+          // VERCEL=1 + FIREBASE_ADMIN_IAM_ENABLED=true without credentials MUST fail closed with 503 ADMIN_IAM_UNAVAILABLE
+          bootStatus: 503,
+          bootError: 'ADMIN_IAM_UNAVAILABLE',
+        });
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('9. Phase 2J.5 — Targeted Security Patch Regression Tests (M-1, L-1, L-3)', () => {
+    async function startPatchServer(appOptions: Parameters<typeof createApp>[0]) {
+      const app = createApp(appOptions);
+      const srv = await new Promise<http.Server>((resolve) => {
+        const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+      });
+      const address = srv.address() as AddressInfo;
+      return {
+        server: srv,
+        baseUrl: `http://127.0.0.1:${address.port}`,
+      };
+    }
+
+    it('M-1: fails closed to "unknown" when trustVercelClientIp is true and never falls back to req.ip or spoofed x-forwarded-for, while preserving local dev behavior', async () => {
+      const vercelSrv = await startPatchServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        trustVercelClientIp: true,
+        isAdminIamEnabledFn: () => true,
+        resolveServerConfigFn: () => ({
+          projectId: BOOTSTRAP_TARGET_PROJECT_ID,
+          effectiveClientProjectId: BOOTSTRAP_TARGET_PROJECT_ID,
+          firestoreDatabaseId: BOOTSTRAP_TARGET_DATABASE_ID,
+          configSource: 'environment',
+          clientServerProjectMismatch: false,
+        }),
+        bootstrapRateLimit: { maxPerIp: 1, maxGlobal: 50, windowMs: 60_000 },
+        tokenVerifier: async () => {
+          throw new Error('INVALID_TOKEN');
+        },
+      });
+
+      try {
+        // 1. Valid x-vercel-forwarded-for (right-most hop) overrides spoofed x-forwarded-for
+        const vffFirst = await fetch(`${vercelSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'x-vercel-forwarded-for': '198.51.100.1, 203.0.113.41',
+            'x-forwarded-for': '192.0.2.10',
+          },
+        });
+        const vffSecondDifferentSpoofXff = await fetch(
+          `${vercelSrv.baseUrl}/api/admin/bootstrap-super-admin`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer bad',
+              'x-vercel-forwarded-for': '198.51.100.99, 203.0.113.41',
+              'x-forwarded-for': '192.0.2.99',
+            },
+          }
+        );
+        expect(vffFirst.status).toBe(401);
+        expect(vffSecondDifferentSpoofXff.status).toBe(429);
+
+        // 2. Valid x-real-ip fallback when x-vercel-forwarded-for is absent (gets its own bucket)
+        const realIpFirst = await fetch(`${vercelSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'x-real-ip': '203.0.113.42',
+            'x-forwarded-for': '192.0.2.10',
+          },
+        });
+        const realIpSecond = await fetch(`${vercelSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'x-real-ip': '203.0.113.42',
+            'x-forwarded-for': '192.0.2.88',
+          },
+        });
+        expect(realIpFirst.status).toBe(401);
+        expect(realIpSecond.status).toBe(429);
+
+        // 3. Missing trusted headers + spoofed x-forwarded-for MUST collapse to 'unknown' (NEVER req.ip / x-forwarded-for)
+        const missingHeadersFirst = await fetch(
+          `${vercelSrv.baseUrl}/api/admin/bootstrap-super-admin`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer bad',
+              'x-forwarded-for': '198.51.100.201',
+            },
+          }
+        );
+        expect(missingHeadersFirst.status).toBe(401);
+
+        // Different spoofed x-forwarded-for STILL hits 'unknown' bucket -> 429 immediately!
+        const missingHeadersDifferentSpoof = await fetch(
+          `${vercelSrv.baseUrl}/api/admin/bootstrap-super-admin`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer bad',
+              'x-forwarded-for': '198.51.100.202',
+            },
+          }
+        );
+        expect(missingHeadersDifferentSpoof.status).toBe(429);
+
+        // 4. Malformed right-most Vercel IP + spoofed x-forwarded-for ALSO fails closed to 'unknown' -> 429
+        const malformedRightmostWithSpoof = await fetch(
+          `${vercelSrv.baseUrl}/api/admin/bootstrap-super-admin`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer bad',
+              'x-vercel-forwarded-for': '203.0.113.99, malformed-hop',
+              'x-forwarded-for': '198.51.100.203',
+            },
+          }
+        );
+        expect(malformedRightmostWithSpoof.status).toBe(429);
+      } finally {
+        await new Promise<void>((resolve) => vercelSrv.server.close(() => resolve()));
+      }
+
+      // 5. Local-development behavior (trustVercelClientIp: false) preserves req.ip / trust-proxy behavior
+      const localSrv = await startPatchServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        trustVercelClientIp: false,
+        isAdminIamEnabledFn: () => true,
+        resolveServerConfigFn: () => ({
+          projectId: BOOTSTRAP_TARGET_PROJECT_ID,
+          effectiveClientProjectId: BOOTSTRAP_TARGET_PROJECT_ID,
+          firestoreDatabaseId: BOOTSTRAP_TARGET_DATABASE_ID,
+          configSource: 'environment',
+          clientServerProjectMismatch: false,
+        }),
+        bootstrapRateLimit: { maxPerIp: 1, maxGlobal: 50, windowMs: 60_000 },
+        tokenVerifier: async () => {
+          throw new Error('INVALID_TOKEN');
+        },
+      });
+      try {
+        const localIp1 = await fetch(`${localSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'x-forwarded-for': '198.51.100.21',
+          },
+        });
+        const localIp2 = await fetch(`${localSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'x-forwarded-for': '198.51.100.22',
+          },
+        });
+        const localIp1Repeat = await fetch(`${localSrv.baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bad',
+            'x-forwarded-for': '198.51.100.21',
+          },
+        });
+        expect(localIp1.status).toBe(401);
+        expect(localIp2.status).toBe(401);
+        expect(localIp1Repeat.status).toBe(429);
+      } finally {
+        await new Promise<void>((resolve) => localSrv.server.close(() => resolve()));
+      }
+    });
+
+    it('L-1: enforces strict origin parsing without parseAllowedOrigins fallback while preserving Preview/Production same-origin and localhost dev', async () => {
+      // 1. Unit checks for strict parser
+      expect(
+        parseStrictAllowedOrigins(
+          [
+            '',
+            'not-a-url',
+            '*',
+            'https://*.alfaresearch.in',
+            'https://user:pass@partner.alfaresearch.in',
+            'https://partner.alfaresearch.in/subpath',
+            'https://partner.alfaresearch.in?query=1',
+            'https://partner.alfaresearch.in#hash',
+            'http://localhost:3000',
+            'http://partner.alfaresearch.in',
+          ].join(','),
+          false
+        )
+      ).toEqual([]);
+
+      // Localhost dev allows ONLY valid loopback HTTP origins when opted in, never non-localhost HTTP
+      expect(
+        parseStrictAllowedOrigins(
+          'http://localhost:3000,http://127.0.0.1:5173,http://evil.example,https://user:pass@localhost:3000,http://localhost:3000/path',
+          true
+        )
+      ).toEqual(['http://localhost:3000', 'http://127.0.0.1:5173']);
+
+      const prevAllowedOrigins = process.env.ALLOWED_ORIGINS;
+      const prevVercel = process.env.VERCEL;
+      const prevNodeEnv = process.env.NODE_ENV;
+
+      try {
+        // 2. Production Vercel mode with HTTP / credentialed / path / malformed / empty ALLOWED_ORIGINS
+        process.env.VERCEL = '1';
+        process.env.NODE_ENV = 'production';
+
+        for (const badEnvValue of [
+          '',
+          'http://localhost:3000',
+          'http://partner.alfaresearch.in',
+          'https://user:pass@partner.alfaresearch.in',
+          'https://partner.alfaresearch.in/app',
+          'not-a-valid-url',
+        ]) {
+          process.env.ALLOWED_ORIGINS = badEnvValue;
+          const prodSrv = await startPatchServer({
+            apiOnlyMode: true,
+            requireProxySecret: false,
+            enforceOriginProtection: true,
+            normalizeVercelRewritePath: true,
+          });
+          try {
+            // Cross-origin MUST fail closed (even if domain matches stripped host from malformed/credentialed/HTTP entry)
+            for (const candidateCrossOrigin of [
+              'http://localhost:3000',
+              'https://partner.alfaresearch.in',
+              'http://partner.alfaresearch.in',
+            ]) {
+              const blocked = await fetch(
+                `${prodSrv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=health`,
+                {
+                  headers: {
+                    Origin: candidateCrossOrigin,
+                    'X-Forwarded-Host': 'alfa-research.vercel.app',
+                    'X-Forwarded-Proto': 'https',
+                  },
+                }
+              );
+              expect(blocked.status).toBe(403);
+              expect(((await blocked.json()) as { error: string }).error).toBe('CORS_ORIGIN_DENIED');
+              expect(blocked.headers.get('access-control-allow-origin')).toBeNull();
+            }
+
+            // Legitimate same-origin Vercel Preview & Production requests still succeed cleanly
+            for (const host of [
+              'alfa-research.vercel.app',
+              'alfa-research-git-patch-2j5.vercel.app',
+            ]) {
+              const sameOriginRes = await fetch(
+                `${prodSrv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=health`,
+                {
+                  headers: {
+                    Origin: `https://${host}`,
+                    'X-Forwarded-Host': host,
+                    'X-Forwarded-Proto': 'https',
+                  },
+                }
+              );
+              expect(sameOriginRes.status).toBe(200);
+              expect(sameOriginRes.headers.get('access-control-allow-origin')).toBeNull();
+            }
+          } finally {
+            await new Promise<void>((resolve) => prodSrv.server.close(() => resolve()));
+          }
+        }
+
+        // 3. Valid localhost development configuration works cleanly without leaking non-localhost HTTP
+        delete process.env.VERCEL;
+        process.env.NODE_ENV = 'development';
+        process.env.ALLOWED_ORIGINS = 'http://localhost:3000,http://evil.example';
+        const devSrv = await startPatchServer({
+          apiOnlyMode: true,
+          requireProxySecret: false,
+          enforceOriginProtection: true,
+        });
+        try {
+          const localhostAllowed = await fetch(`${devSrv.baseUrl}/api/health`, {
+            headers: {
+              Origin: 'http://localhost:3000',
+              Host: '127.0.0.1:3000',
+            },
+          });
+          expect(localhostAllowed.status).toBe(200);
+          expect(localhostAllowed.headers.get('access-control-allow-origin')).toBe(
+            'http://localhost:3000'
+          );
+
+          const nonLocalhostHttpDenied = await fetch(`${devSrv.baseUrl}/api/health`, {
+            headers: {
+              Origin: 'http://evil.example',
+              Host: '127.0.0.1:3000',
+            },
+          });
+          expect(nonLocalhostHttpDenied.status).toBe(403);
+          expect(((await nonLocalhostHttpDenied.json()) as { error: string }).error).toBe(
+            'CORS_ORIGIN_DENIED'
+          );
+        } finally {
+          await new Promise<void>((resolve) => devSrv.server.close(() => resolve()));
+        }
+      } finally {
+        if (prevAllowedOrigins === undefined) {
+          delete process.env.ALLOWED_ORIGINS;
+        } else {
+          process.env.ALLOWED_ORIGINS = prevAllowedOrigins;
+        }
+        if (prevVercel === undefined) {
+          delete process.env.VERCEL;
+        } else {
+          process.env.VERCEL = prevVercel;
+        }
+        if (prevNodeEnv === undefined) {
+          delete process.env.NODE_ENV;
+        } else {
+          process.env.NODE_ENV = prevNodeEnv;
+        }
+      }
+    });
+
+    it('L-3: applies identical strict traversal, encoded separator, null-byte, backslash, and recursion validation to direct /api/* paths', async () => {
+      // Valid direct /api/* routes normalize cleanly with query strings preserved
+      expect(normalizeVercelApiRequestUrl('/api/health')).toEqual({
+        ok: true,
+        normalizedUrl: '/api/health',
+      });
+      expect(normalizeVercelApiRequestUrl('/api/health/')).toEqual({
+        ok: true,
+        normalizedUrl: '/api/health',
+      });
+      expect(normalizeVercelApiRequestUrl('/api/admin/users/uid_123?tag=a&tag=b')).toEqual({
+        ok: true,
+        normalizedUrl: '/api/admin/users/uid_123?tag=a&tag=b',
+      });
+      expect(normalizeVercelApiRequestUrl('/api')).toEqual({
+        ok: true,
+        normalizedUrl: '/api',
+      });
+      expect(normalizeVercelApiRequestUrl('/api/')).toEqual({
+        ok: true,
+        normalizedUrl: '/api',
+      });
+
+      // Direct /api/* path attacks MUST fail closed identically to ?__alfa_path=
+      const maliciousDirectApiUrls = [
+        '/api/admin/../health',
+        '/api/admin/./health',
+        '/api/..',
+        '/api/admin%2f..%2fhealth',
+        '/api/admin%2F..%2Fhealth',
+        '/api/admin%252f..%252fhealth',
+        '/api/admin%5chealth',
+        '/api/admin%5Chealth',
+        '/api/admin%00health',
+        '/api/admin\\health',
+        '/api//health',
+        '/api/admin@evil.example',
+        '/api/https://evil.example/health',
+        '/api/health.json',
+        '/api/%E0%A4%A',
+        '/api/health?__alfa_path=admin/overview',
+      ];
+
+      for (const badDirectUrl of maliciousDirectApiUrls) {
+        const res = normalizeVercelApiRequestUrl(badDirectUrl);
+        expect(res.ok, `Expected rejection for direct API path: ${badDirectUrl}`).toBe(false);
+        if (!res.ok) {
+          expect(res.status).toBe(400);
+          expect(res.error).toBe('INVALID_REQUEST_PATH');
+        }
+      }
+
+      // Direct recursion segments fail closed with 404 NOT_FOUND
+      for (const directRecursiveUrl of [
+        '/api/index',
+        '/api/index/',
+        '/api/index/test',
+        '/api/_proxy',
+        '/api/proxy/health',
+      ]) {
+        expect(normalizeVercelApiRequestUrl(directRecursiveUrl)).toMatchObject({
+          ok: false,
+          status: 404,
+          error: 'NOT_FOUND',
+        });
+      }
+
+      // Live HTTP check against Express middleware with normalizeVercelRewritePath=true
+      const srv = await startPatchServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        normalizeVercelRewritePath: true,
+      });
+      try {
+        const directHealth = await fetch(`${srv.baseUrl}/api/health?foo=bar`);
+        expect(directHealth.status).toBe(200);
+
+        const directEncodedRes = await fetch(`${srv.baseUrl}/api/admin%2f..%2fhealth`);
+        expect(directEncodedRes.status).toBe(400);
+        expect(((await directEncodedRes.json()) as { error: string }).error).toBe(
+          'INVALID_REQUEST_PATH'
+        );
+
+        const directOverrideRes = await fetch(
+          `${srv.baseUrl}/api/health?${VERCEL_INTERNAL_PATH_PARAM}=admin/overview`
+        );
+        expect(directOverrideRes.status).toBe(400);
+        expect(((await directOverrideRes.json()) as { error: string }).error).toBe(
+          'INVALID_REQUEST_PATH'
+        );
+
+        const directProxyRes = await fetch(`${srv.baseUrl}/api/_proxy`);
+        expect(directProxyRes.status).toBe(404);
+        expect(((await directProxyRes.json()) as { error: string }).error).toBe('NOT_FOUND');
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+    });
+  });
 });
+

@@ -17,6 +17,7 @@ import {
   db,
   googleProvider,
   handleFirestoreError,
+  isFirebaseClientConfigured,
   OperationType,
 } from '../lib/firebase';
 import { isBootstrappedSuperAdminEmail } from '../config/rbac';
@@ -89,14 +90,20 @@ export function mapFirebaseAuthError(error: unknown): string {
 
 /**
  * Ensures a Firestore `/users/{uid}` profile exists for an authenticated Firebase user.
- * SECURITY: Always assigns role === 'MEMBER' on document creation. Client cannot assign
- * elevated roles; the bootstrapped Super Admin email receives SUPER_ADMIN privileges
- * dynamically via Firestore security rules and server token checks.
+ * SECURITY (Phase 2H.2): Always assigns role === 'MEMBER' on document creation. Client cannot
+ * assign elevated roles, and email-only Super Admin elevation has been permanently removed from
+ * Firestore rules, backend token checks, and client resolution. Initial SUPER_ADMIN status is
+ * established exclusively via the one-time server-side bootstrap endpoint after Google Sign-In.
  */
 async function ensureMemberProfileDocument(
   firebaseUser: User,
   overrides?: { fullName?: string; phone?: string; termsAccepted?: boolean }
 ): Promise<void> {
+  if (!isFirebaseClientConfigured() || !db) {
+    throw new Error(
+      'Firebase Firestore is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   const userRef = doc(db, 'users', firebaseUser.uid);
   const path = `users/${firebaseUser.uid}`;
 
@@ -158,6 +165,12 @@ export async function registerWithEmail(input: RegisterMemberInput): Promise<Use
     );
   }
 
+  if (!isFirebaseClientConfigured() || !auth) {
+    throw new Error(
+      'Firebase authentication is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
+
   const credential = await createUserWithEmailAndPassword(
     auth,
     input.email.trim().toLowerCase(),
@@ -184,6 +197,11 @@ export async function registerWithEmail(input: RegisterMemberInput): Promise<Use
 }
 
 export async function loginWithEmail(email: string, password: string): Promise<User> {
+  if (!isFirebaseClientConfigured() || !auth) {
+    throw new Error(
+      'Firebase authentication is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   const credential = await signInWithEmailAndPassword(
     auth,
     email.trim().toLowerCase(),
@@ -194,6 +212,11 @@ export async function loginWithEmail(email: string, password: string): Promise<U
 }
 
 export async function loginWithGoogle(): Promise<User> {
+  if (!isFirebaseClientConfigured() || !auth) {
+    throw new Error(
+      'Firebase authentication is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   const credential = await signInWithPopup(auth, googleProvider);
   await ensureMemberProfileDocument(credential.user, {
     fullName: credential.user.displayName || undefined,
@@ -203,10 +226,20 @@ export async function loginWithGoogle(): Promise<User> {
 }
 
 export async function sendResetPasswordEmail(email: string): Promise<void> {
+  if (!isFirebaseClientConfigured() || !auth) {
+    throw new Error(
+      'Firebase authentication is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   await sendPasswordResetEmail(auth, email.trim().toLowerCase());
 }
 
 export async function resendVerificationEmail(): Promise<void> {
+  if (!isFirebaseClientConfigured() || !auth) {
+    throw new Error(
+      'Firebase authentication is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   if (!auth.currentUser) {
     throw new Error('No authenticated user session found.');
   }
@@ -217,6 +250,11 @@ export async function changeMemberPassword(
   currentPassword: string,
   newPassword: string
 ): Promise<void> {
+  if (!isFirebaseClientConfigured() || !auth) {
+    throw new Error(
+      'Firebase authentication is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   const user = auth.currentUser;
   if (!user || !user.email) {
     throw new Error('You must be signed in to change your password.');
@@ -233,6 +271,9 @@ export async function changeMemberPassword(
 }
 
 export async function logoutMember(): Promise<void> {
+  if (!isFirebaseClientConfigured() || !auth) {
+    return;
+  }
   await signOut(auth);
 }
 

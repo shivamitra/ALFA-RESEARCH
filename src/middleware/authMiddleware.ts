@@ -7,9 +7,9 @@ import {
   REQUIRED_ADMIN_IAM_ROLES,
   verifyFirebaseIdToken,
   type AuthoritativeUserAccess,
-} from '../lib/firebaseAdmin';
-import { isValidRole, normalizeEmail } from '../config/rbac';
-import type { AccountStatus, UserRole } from '../types/domain';
+} from '../lib/firebaseAdmin.js';
+import { isValidRole, normalizeEmail } from '../config/rbac.js';
+import type { AccountStatus, UserRole } from '../types/domain.js';
 
 export interface AuthenticatedUser {
   uid: string;

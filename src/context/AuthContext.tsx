@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { Navigate } from 'react-router-dom';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth } from '../lib/firebase';
+import { auth, isFirebaseClientConfigured } from '../lib/firebase';
 import { getUserProfile } from '../services/userService';
 import { resolveEffectiveClientRole } from '../services/authService';
 import type { UserProfile, UserRole } from '../types/domain';
@@ -61,6 +61,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (!isFirebaseClientConfigured() || !auth) {
+      setUser(null);
+      setProfile(null);
+      setProfileError(
+        'Authentication is unavailable because Firebase client configuration is missing or invalid for this environment.'
+      );
+      setAuthReady(true);
+      return;
+    }
+
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
       setAuthReady(true);
@@ -71,7 +81,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [loadProfileForUser]);
 
   const refreshProfile = useCallback(async () => {
-    if (auth.currentUser) {
+    if (auth?.currentUser) {
       await auth.currentUser.reload();
       setUser(auth.currentUser);
       await loadProfileForUser(auth.currentUser);
@@ -79,7 +89,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [loadProfileForUser]);
 
   const getIdToken = useCallback(async (forceRefresh = false): Promise<string | null> => {
-    if (!auth.currentUser) return null;
+    if (!auth?.currentUser) return null;
     return auth.currentUser.getIdToken(forceRefresh);
   }, []);
 

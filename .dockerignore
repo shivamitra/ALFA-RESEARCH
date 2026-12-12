@@ -1,0 +1,46 @@
+# Dependencies & build outputs
+node_modules
+dist
+dist-server
+coverage
+
+# Git & local environment / secrets
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*service-account*.json
+*firebase-adminsdk*.json
+credentials*.json
+
+# Legacy Firebase applet config & backups (Cloud Run must never fall back to omega-safeguard-r2sm5)
+firebase-applet-config.json
+firebase-applet-config.backup.json
+
+# Firebase CLI / emulator artifacts
+.firebaserc
+firebase.json
+firestore.rules
+firestore.indexes.json
+firebase-blueprint.json
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+
+# Vercel-only frontend / proxy files
+api
+vercel.json
+
+# Tests, lint config, and documentation
+tests
+eslint.config.mjs
+security_spec.md
+metadata.json
+bun.lock

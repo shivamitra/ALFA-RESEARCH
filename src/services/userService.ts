@@ -10,7 +10,13 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  isFirebaseClientConfigured,
+  OperationType,
+} from '../lib/firebase';
 import type { SubscriptionRecord, UserProfile } from '../types/domain';
 
 function timestampToIso(value: unknown): string {
@@ -24,6 +30,11 @@ function timestampToIso(value: unknown): string {
 }
 
 export async function getUserProfile(uid: string): Promise<UserProfile | null> {
+  if (!isFirebaseClientConfigured() || !db) {
+    throw new Error(
+      'Firebase Firestore is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   const path = `users/${uid}`;
   try {
     const snap = await getDoc(doc(db, 'users', uid));
@@ -70,6 +81,12 @@ export async function updateOwnProfile(
     throw new Error('Please enter a valid mobile number (8–20 digits) or leave blank.');
   }
 
+  if (!isFirebaseClientConfigured() || !db || !auth) {
+    throw new Error(
+      'Firebase Firestore is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
+
   const path = `users/${uid}`;
   try {
     await updateDoc(doc(db, 'users', uid), {
@@ -84,6 +101,11 @@ export async function updateOwnProfile(
 }
 
 export async function getOwnLatestSubscription(uid: string): Promise<SubscriptionRecord | null> {
+  if (!isFirebaseClientConfigured() || !db) {
+    throw new Error(
+      'Firebase Firestore is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   const path = 'subscriptions';
   try {
     const q = query(collection(db, path), where('uid', '==', uid), limit(5));

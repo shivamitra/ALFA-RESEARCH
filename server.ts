@@ -1,10 +1,11 @@
 import 'dotenv/config';
 import express, { type Express } from 'express';
+import fs from 'fs';
+import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import {
   AdminIamUnavailableError,
   BOOTSTRAP_RECOVERY_ENDPOINT,
@@ -16,6 +17,7 @@ import {
   getServerFirebaseStatus,
   isAdminIamEnabled,
   isFirebaseAuthIamError,
+  isVercelRuntime,
   logBootstrapSecurityEvent,
   persistComplianceSettingsAsAdmin,
   recordTrustedPaymentAsAdmin,
@@ -34,30 +36,38 @@ import {
   type SyncUserAccessResult,
   type TrustedPaymentInput,
   type TrustedSubscriptionInput,
-} from './src/lib/firebaseAdmin';
+} from './src/lib/firebaseAdmin.js';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import {
   createAuthMiddleware,
   type AuthenticatedRequest,
   type TokenVerifier,
   type UserAccessResolver,
-} from './src/middleware/authMiddleware';
+} from './src/middleware/authMiddleware.js';
 import {
   createRegulatoryGateMiddleware,
   requirePermission,
   requireRole,
-} from './src/middleware/roleMiddleware';
+} from './src/middleware/roleMiddleware.js';
 import {
   createDefaultComplianceConfig,
   serializeComplianceStatus,
   validateComplianceUpdate,
   type ServerComplianceConfig,
-} from './src/services/complianceService';
+} from './src/services/complianceService.js';
 import {
   canChangeUserRole,
   isValidRole,
   ROLE_PERMISSIONS_MATRIX,
-} from './src/config/rbac';
+} from './src/config/rbac.js';
+import {
+  evaluateApiRequestOrigin,
+  extractVerifiedVercelClientIp,
+  MAX_API_BODY_BYTES,
+  normalizeVercelApiRequestUrl,
+  parseStrictAllowedOrigins,
+  resolveIncomingRequestOrigin,
+} from './src/lib/requestSecurity.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -207,6 +217,27 @@ export interface BootstrapRateLimitOptions {
   checkAllowed?: (ipKey: string) => { allowed: boolean; scope?: 'ip' | 'global' };
 }
 
+export const MIN_PROXY_SECRET_LENGTH = 32;
+
+interface ProxyAwareRequest extends express.Request {
+  proxyVerified?: boolean;
+}
+
+function timingSafeSecretMatch(provided: string, expected: string): boolean {
+  if (!provided || !expected) {
+    return false;
+  }
+  const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
+
+export interface ExternalRateLimitDecision {
+  allowed: boolean;
+  status?: 429 | 503;
+  error?: string;
+}
+
 export interface CreateAppOptions {
   tokenVerifier?: TokenVerifier;
   userAccessResolver?: UserAccessResolver;
@@ -214,9 +245,24 @@ export interface CreateAppOptions {
   complianceLoader?: () => Promise<ServerComplianceConfig | null>;
   rateLimitMaxRequests?: number;
   rateLimitWindowMs?: number;
+  maxTrackedEnquiryIps?: number;
   bootstrapRateLimit?: BootstrapRateLimitOptions;
+  externalRateLimitCheck?: (params: {
+    route: 'enquiries' | 'bootstrap' | 'recover_claims';
+    clientIp: string;
+  }) => Promise<ExternalRateLimitDecision> | ExternalRateLimitDecision;
   isAdminIamEnabledFn?: () => boolean;
   resolveServerConfigFn?: () => ResolvedServerFirebaseConfig;
+  requireProxySecret?: boolean;
+  proxySecret?: string;
+  proxySecretPrevious?: string;
+  allowedOrigins?: string[];
+  trustVercelClientIp?: boolean;
+  enforceOriginProtection?: boolean;
+  normalizeVercelRewritePath?: boolean;
+  allowInsecureLocalhost?: boolean;
+  apiOnlyMode?: boolean;
+  minimizeHealthResponse?: boolean;
   enquiryWriter?: (input: AdminEnquiryInput) => Promise<{ persisted: true; documentId: string }>;
   roleSyncHandler?: (params: SyncUserAccessParams) => Promise<SyncUserAccessResult>;
   bootstrapSuperAdminHandler?: (decoded: DecodedIdToken) => Promise<FirstSuperAdminBootstrapResult>;
@@ -257,6 +303,81 @@ export function validateServerEnv(): {
     environment,
     firebaseConfigured: fbStatus.configured,
     warnings,
+  };
+}
+
+/**
+ * Terminal four-argument Express error handler (M-2).
+ * Guarantees JSON-only responses with `Cache-Control: private, no-store`, zero stack traces,
+ * zero secret/credential leakage, and strict mapping of parser/transport/unexpected errors.
+ */
+export function createTerminalErrorHandler(): express.ErrorRequestHandler {
+  return (err, _req, res, next) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('Vary', 'Authorization, Origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const record =
+      err && typeof err === 'object'
+        ? (err as { type?: unknown; status?: unknown; statusCode?: unknown })
+        : null;
+    const errType = typeof record?.type === 'string' ? record.type : '';
+    const errStatus =
+      typeof record?.status === 'number'
+        ? record.status
+        : typeof record?.statusCode === 'number'
+          ? record.statusCode
+          : null;
+
+    if (errType === 'entity.too.large' || errStatus === 413) {
+      res.status(413).json({
+        ok: false,
+        error: 'PAYLOAD_TOO_LARGE',
+        message: 'Request body exceeds the maximum allowed size.',
+      });
+      return;
+    }
+
+    if (errType === 'encoding.unsupported' || errStatus === 415) {
+      res.status(415).json({
+        ok: false,
+        error: 'UNSUPPORTED_MEDIA_TYPE',
+        message: 'Unsupported content encoding.',
+      });
+      return;
+    }
+
+    if (errType === 'request.aborted') {
+      res.status(400).json({
+        ok: false,
+        error: 'REQUEST_ABORTED',
+        message: 'Request was aborted before completion.',
+      });
+      return;
+    }
+
+    if (
+      errType === 'entity.parse.failed' ||
+      (err instanceof SyntaxError && errStatus === 400)
+    ) {
+      res.status(400).json({
+        ok: false,
+        error: 'MALFORMED_JSON',
+        message: 'Request body must be valid JSON.',
+      });
+      return;
+    }
+
+    res.status(500).json({
+      ok: false,
+      error: 'INTERNAL_ERROR',
+      message: 'An unexpected server error occurred.',
+    });
   };
 }
 
@@ -305,23 +426,42 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const subscriptionWriter = options.subscriptionWriter ?? recordTrustedSubscriptionAsAdmin;
   const paymentWriter = options.paymentWriter ?? recordTrustedPaymentAsAdmin;
 
-  // Per-instance sliding-window rate limiter for public enquiry endpoint
+  // Per-instance best-effort sliding-window burst limiter for public enquiry endpoint.
+  // SERVERLESS LIMITATION: In-memory Maps are scoped strictly to a single Node instance and reset
+  // on cold starts; they do NOT enforce global cross-instance quotas across serverless workers.
+  // Edge cross-instance enforcement requires Vercel WAF Rate Limiting (or a shared Redis store).
   const enquiryRateLimitMap = new Map<string, { timestamps: number[] }>();
   const rateLimitWindowMs = options.rateLimitWindowMs ?? 15 * 60 * 1000;
   const rateLimitMaxRequests = options.rateLimitMaxRequests ?? 5;
+  const maxTrackedEnquiryIps = options.maxTrackedEnquiryIps ?? 1000;
 
   function isRateLimited(ipKey: string): boolean {
     const now = Date.now();
-    const entry = enquiryRateLimitMap.get(ipKey) ?? { timestamps: [] };
+    const normalizedIp = ipKey.trim() || 'unknown';
+    if (!enquiryRateLimitMap.has(normalizedIp) && enquiryRateLimitMap.size >= maxTrackedEnquiryIps) {
+      for (const [key, entry] of enquiryRateLimitMap.entries()) {
+        const fresh = entry.timestamps.filter((ts) => now - ts < rateLimitWindowMs);
+        if (fresh.length === 0) {
+          enquiryRateLimitMap.delete(key);
+        } else {
+          entry.timestamps = fresh;
+        }
+      }
+      if (enquiryRateLimitMap.size >= maxTrackedEnquiryIps) {
+        return true;
+      }
+    }
+
+    const entry = enquiryRateLimitMap.get(normalizedIp) ?? { timestamps: [] };
     entry.timestamps = entry.timestamps.filter((ts) => now - ts < rateLimitWindowMs);
 
     if (entry.timestamps.length >= rateLimitMaxRequests) {
-      enquiryRateLimitMap.set(ipKey, entry);
+      enquiryRateLimitMap.set(normalizedIp, entry);
       return true;
     }
 
     entry.timestamps.push(now);
-    enquiryRateLimitMap.set(ipKey, entry);
+    enquiryRateLimitMap.set(normalizedIp, entry);
     return false;
   }
 
@@ -411,29 +551,69 @@ export function createApp(options: CreateAppOptions = {}): Express {
     'payment'
   );
 
-  app.set('trust proxy', 1);
-  app.use(express.json({ limit: '64kb' }));
+  const vercelRuntime = isVercelRuntime();
+  const isLocalDevelopment =
+    !IS_PRODUCTION &&
+    !vercelRuntime &&
+    (process.env.NODE_ENV ?? '').trim().toLowerCase() === 'development';
+  const allowInsecureLocalhost = options.allowInsecureLocalhost ?? isLocalDevelopment;
+  const requireProxySecret =
+    options.requireProxySecret ??
+    (vercelRuntime
+      ? false
+      : (process.env.REQUIRE_PROXY_SECRET ?? '').trim().toLowerCase() === 'true');
+  const proxySecret = (options.proxySecret ?? process.env.ALFA_PROXY_SECRET ?? '').trim();
+  const proxySecretPrevious = (
+    options.proxySecretPrevious ??
+    process.env.ALFA_PROXY_SECRET_PREVIOUS ??
+    ''
+  ).trim();
+  const allowedOrigins =
+    options.allowedOrigins !== undefined
+      ? options.allowedOrigins
+      : parseStrictAllowedOrigins(process.env.ALLOWED_ORIGINS, allowInsecureLocalhost);
+  const trustVercelClientIp = options.trustVercelClientIp ?? vercelRuntime;
+  const enforceOriginProtection = options.enforceOriginProtection ?? vercelRuntime;
+  const normalizeVercelRewritePath = options.normalizeVercelRewritePath ?? vercelRuntime;
+  const apiOnlyMode =
+    options.apiOnlyMode ?? (process.env.API_ONLY_MODE ?? '').trim().toLowerCase() === 'true';
+  const minimizeHealthResponse =
+    options.minimizeHealthResponse ?? (IS_PRODUCTION || apiOnlyMode);
 
-  // Structured JSON response for malformed JSON request bodies (never leak HTML/stack traces)
-  app.use(
-    (
-      err: unknown,
-      _req: express.Request,
-      res: express.Response,
-      next: express.NextFunction
-    ) => {
-      const syntaxErr = err instanceof SyntaxError ? (err as SyntaxError & { status?: unknown }) : null;
-      if (syntaxErr && syntaxErr.status === 400) {
-        res.status(400).json({
+  function resolveClientIp(req: ProxyAwareRequest): string {
+    if (trustVercelClientIp) {
+      return extractVerifiedVercelClientIp(req.headers) ?? 'unknown';
+    }
+    if (req.proxyVerified === true) {
+      const verifiedHeader = req.header('x-alfa-client-ip')?.trim() ?? '';
+      if (verifiedHeader && net.isIP(verifiedHeader) !== 0) {
+        return verifiedHeader;
+      }
+    }
+    return req.ip || 'unknown';
+  }
+
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  if (normalizeVercelRewritePath) {
+    app.use((req, res, next) => {
+      const normalized = normalizeVercelApiRequestUrl(req.url);
+      if (!normalized.ok) {
+        res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+        res.setHeader('Vary', 'Authorization, Origin');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.status(normalized.status).json({
           ok: false,
-          error: 'MALFORMED_JSON',
-          message: 'Request body must be valid JSON.',
+          error: normalized.error,
+          message: normalized.message,
         });
         return;
       }
-      next(err);
-    }
-  );
+      req.url = normalized.normalizedUrl;
+      next();
+    });
+  }
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -442,12 +622,186 @@ export function createApp(options: CreateAppOptions = {}): Express {
     next();
   });
 
+  // Minimal container liveness/startup probe for standalone Node/Cloud Run (zero internal/Firebase metadata)
+  app.get('/healthz', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.status(200).json({ ok: true });
+  });
+
+  // Origin protection, non-cacheable API enforcement, and strict CORS on EVERY /api/* route.
+  // Runs BEFORE JSON body parsing, rate-limit bucket allocation, and Firebase Admin calls.
+  app.use('/api', (req: ProxyAwareRequest, res, next) => {
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('Vary', 'Authorization, Origin');
+
+    if (requireProxySecret) {
+      if (proxySecret.length < MIN_PROXY_SECRET_LENGTH) {
+        res.status(503).json({
+          ok: false,
+          error: 'SERVICE_UNAVAILABLE',
+          message: 'API origin protection is temporarily unavailable.',
+        });
+        return;
+      }
+
+      const suppliedSecret = req.header('x-alfa-proxy-secret') ?? '';
+      const matchesPrimary = timingSafeSecretMatch(suppliedSecret, proxySecret);
+      const matchesPrevious =
+        proxySecretPrevious.length >= MIN_PROXY_SECRET_LENGTH &&
+        timingSafeSecretMatch(suppliedSecret, proxySecretPrevious);
+
+      if (!matchesPrimary && !matchesPrevious) {
+        res.status(403).json({
+          ok: false,
+          error: 'FORBIDDEN',
+          message: 'Access denied.',
+        });
+        return;
+      }
+
+      req.proxyVerified = true;
+    }
+
+    const requestOrigin = req.header('origin')?.trim();
+    if (enforceOriginProtection) {
+      const incomingOrigin = resolveIncomingRequestOrigin(req.headers, {
+        encryptedSocket: (req.socket as { encrypted?: boolean } | undefined)?.encrypted,
+        allowInsecureLocalhost,
+      });
+      const originDecision = evaluateApiRequestOrigin({
+        rawOriginHeader: requestOrigin,
+        incomingOrigin,
+        allowedOrigins,
+        allowInsecureLocalhost,
+      });
+
+      if (!originDecision.allowed) {
+        res.status(403).json({
+          ok: false,
+          error: 'CORS_ORIGIN_DENIED',
+          message: 'Cross-origin request denied.',
+        });
+        return;
+      }
+
+      if (originDecision.corsOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', originDecision.corsOrigin);
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+        if (req.method === 'OPTIONS') {
+          res.status(204).end();
+          return;
+        }
+      } else if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    } else if (allowedOrigins.length > 0 && requestOrigin) {
+      // Secondary browser-layer CORS enforcement when running behind a proxy
+      if (!allowedOrigins.includes(requestOrigin)) {
+        res.status(403).json({
+          ok: false,
+          error: 'CORS_ORIGIN_DENIED',
+          message: 'Cross-origin request denied.',
+        });
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+
+    if (
+      !['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(
+        req.method.toUpperCase()
+      )
+    ) {
+      res.setHeader('Allow', 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
+      res.status(405).json({
+        ok: false,
+        error: 'METHOD_NOT_ALLOWED',
+        message: 'HTTP method not allowed on this endpoint.',
+      });
+      return;
+    }
+
+    next();
+  });
+
+  const jsonBodyParser = express.json({ limit: '64kb' });
+  app.use((req, res, next) => {
+    const contentLengthRaw = req.headers['content-length'];
+    if (contentLengthRaw !== undefined) {
+      const declaredBytes = Number(String(contentLengthRaw).trim());
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_API_BODY_BYTES) {
+        res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+        res.setHeader('Vary', 'Authorization, Origin');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.status(413).json({
+          ok: false,
+          error: 'PAYLOAD_TOO_LARGE',
+          message: 'Request body exceeds the maximum allowed size.',
+        });
+        return;
+      }
+    }
+
+    // Handle runtimes (e.g. legacy @vercel/node helpers) where req.body may already be pre-parsed
+    if (req.body !== undefined) {
+      let bodyBytes = 0;
+      try {
+        if (Buffer.isBuffer(req.body)) {
+          bodyBytes = req.body.byteLength;
+        } else if (typeof req.body === 'string') {
+          bodyBytes = Buffer.byteLength(req.body, 'utf8');
+        } else {
+          bodyBytes = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
+        }
+      } catch {
+        bodyBytes = MAX_API_BODY_BYTES + 1;
+      }
+      if (bodyBytes > MAX_API_BODY_BYTES) {
+        res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+        res.setHeader('Vary', 'Authorization, Origin');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.status(413).json({
+          ok: false,
+          error: 'PAYLOAD_TOO_LARGE',
+          message: 'Request body exceeds the maximum allowed size.',
+        });
+        return;
+      }
+      next();
+      return;
+    }
+
+    jsonBodyParser(req, res, next);
+  });
+
   app.get('/api/health', async (_req, res) => {
-    const fb = getServerFirebaseStatus();
     const state = await loadAuthoritativeComplianceState();
+    const regulatoryStatus = state?.regulatoryStatus ?? 'DEVELOPMENT_EDUCATIONAL';
+
+    // L-4: Minimize unauthenticated /api/health metadata in production / Cloud Run API-only mode.
+    // Detailed project, database, and IAM diagnostics remain restricted to authenticated
+    // ADMIN / SUPER_ADMIN callers via GET /api/admin/overview.
+    if (minimizeHealthResponse) {
+      res.json({
+        ok: true,
+        regulatoryStatus,
+      });
+      return;
+    }
+
+    const fb = getServerFirebaseStatus();
     res.json({
       ok: true,
-      regulatoryStatus: state?.regulatoryStatus ?? 'DEVELOPMENT_EDUCATIONAL',
+      regulatoryStatus,
       firebase: {
         configured: fb.configured,
         projectId: fb.projectId,
@@ -502,8 +856,47 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res: express.Response,
     routeName: 'bootstrap' | 'recover_claims'
   ): Promise<DecodedIdToken | null> {
-    // 1. Strict rate limiting BEFORE any expensive token verification or Firebase calls
-    const limitResult = enforceBootstrapRateLimit(req.ip || 'unknown');
+    const clientIp = resolveClientIp(req as ProxyAwareRequest);
+
+    // 1a. Optional external / edge rate-limit hook (fail closed if hook errors)
+    if (options.externalRateLimitCheck) {
+      try {
+        const ext = await options.externalRateLimitCheck({ route: routeName, clientIp });
+        if (!ext || typeof ext.allowed !== 'boolean') {
+          res.status(503).json({
+            ok: false,
+            committed: false,
+            error: 'RATE_LIMITER_UNAVAILABLE',
+            message: 'Bootstrap rate limiter is unavailable. Request failed closed.',
+          });
+          return null;
+        }
+        if (!ext.allowed) {
+          const status = ext.status ?? 429;
+          res.status(status).json({
+            ok: false,
+            committed: false,
+            error: ext.error ?? (status === 429 ? 'RATE_LIMITED' : 'RATE_LIMITER_UNAVAILABLE'),
+            message:
+              status === 429
+                ? 'Too many administrative bootstrap requests. Please wait before trying again.'
+                : 'Bootstrap rate limiter is unavailable. Request failed closed.',
+          });
+          return null;
+        }
+      } catch {
+        res.status(503).json({
+          ok: false,
+          committed: false,
+          error: 'RATE_LIMITER_UNAVAILABLE',
+          message: 'Bootstrap rate limiter is unavailable. Request failed closed.',
+        });
+        return null;
+      }
+    }
+
+    // 1b. Per-instance best-effort rate limiting BEFORE expensive token verification or Firebase calls
+    const limitResult = enforceBootstrapRateLimit(clientIp);
     if (!limitResult.ok) {
       logBootstrapSecurityEvent('warn', `${routeName}_rate_limited`, {
         status: limitResult.status,
@@ -1124,7 +1517,26 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // Server-authoritative general enquiry endpoint: validates, anti-spam filters, rate limits,
   // and persists strictly via Firebase Admin SDK (direct client Firestore writes are DENIED).
   app.post('/api/enquiries', async (req, res) => {
-    const clientIp = req.ip || 'unknown';
+    const clientIp = resolveClientIp(req as ProxyAwareRequest);
+
+    if (options.externalRateLimitCheck) {
+      try {
+        const ext = await options.externalRateLimitCheck({ route: 'enquiries', clientIp });
+        if (!ext?.allowed) {
+          res.status(ext?.status ?? 429).json({
+            error: ext?.error ?? 'RATE_LIMITED',
+            message: 'Too many enquiries submitted recently. Please wait 15 minutes before trying again.',
+          });
+          return;
+        }
+      } catch {
+        res.status(503).json({
+          error: 'RATE_LIMITER_UNAVAILABLE',
+          message: 'Enquiry rate limiter is temporarily unavailable.',
+        });
+        return;
+      }
+    }
 
     if (isRateLimited(clientIp)) {
       res.status(429).json({
@@ -1224,6 +1636,21 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   });
 
+  if (apiOnlyMode) {
+    app.use((_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      res.status(404).json({
+        ok: false,
+        error: 'NOT_FOUND',
+        message: 'Resource not found.',
+      });
+    });
+  }
+
+  // Terminal JSON error handler catching body-parser, transport, and unexpected errors safely
+  app.use(createTerminalErrorHandler());
+
   return app;
 }
 
@@ -1233,26 +1660,40 @@ async function startServer() {
     console.warn(`[ALFA RESEARCH ENV WARNING] ${warning}`);
   }
 
-  const app = createApp();
+  const apiOnly = (process.env.API_ONLY_MODE ?? '').trim().toLowerCase() === 'true';
+  const app = createApp({ apiOnlyMode: apiOnly });
 
-  if (!IS_PRODUCTION) {
+  if (!IS_PRODUCTION && !apiOnly) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!apiOnly) {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    if (fs.existsSync(path.join(distPath, 'index.html'))) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    } else {
+      app.use((_req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        res.status(404).json({
+          ok: false,
+          error: 'NOT_FOUND',
+          message: 'Resource not found.',
+        });
+      });
+    }
   }
 
   app.listen(PORT, '0.0.0.0', () => {
     const fb = getServerFirebaseStatus();
     console.log(
-      `ALFA RESEARCH server listening on http://0.0.0.0:${PORT} (env=${envCheck.environment}, firebase=${fb.projectId ?? 'unconfigured'})`
+      `ALFA RESEARCH server listening on http://0.0.0.0:${PORT} (env=${envCheck.environment}, apiOnly=${String(apiOnly)}, firebase=${fb.projectId ?? 'unconfigured'})`
     );
   });
 }

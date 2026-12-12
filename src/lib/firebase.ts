@@ -1,6 +1,6 @@
-import { getApp, getApps, initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
+import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
+import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
 import { firebaseConfig, isFirebaseClientConfigured } from '../config/firebaseConfig';
 
@@ -30,15 +30,24 @@ export interface FirestoreErrorInfo {
   };
 }
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const isClientConfigured = isFirebaseClientConfigured(firebaseConfig);
 
-// Pass explicit firestoreDatabaseId unless targeting the default `(default)` database
-export const db =
-  firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
+const app: FirebaseApp | null = isClientConfigured
+  ? getApps().length > 0
+    ? getApp()
+    : initializeApp(firebaseConfig)
+  : null;
+
+// Pass explicit firestoreDatabaseId unless targeting the default `(default)` database.
+// When unconfigured (e.g. external build missing explicit alfa-research config), do NOT
+// initialize Firebase or fall back to any legacy project.
+export const db: Firestore = app
+  ? firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
     ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-    : getFirestore(app);
+    : getFirestore(app)
+  : (null as unknown as Firestore);
 
-export const auth = getAuth(app);
+export const auth: Auth = app ? getAuth(app) : (null as unknown as Auth);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -52,6 +61,10 @@ let cachedStorage: FirebaseStorage | null | undefined;
 export function getOptionalStorage(
   bucketOverride?: string | null
 ): FirebaseStorage | null {
+  if (!app) {
+    return null;
+  }
+
   const bucket =
     bucketOverride !== undefined
       ? (bucketOverride ?? '').trim()
@@ -86,16 +99,17 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const currentUser = auth?.currentUser ?? null;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: currentUser?.uid,
+      email: currentUser?.email,
+      emailVerified: currentUser?.emailVerified,
+      isAnonymous: currentUser?.isAnonymous,
+      tenantId: currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],

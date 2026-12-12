@@ -9,7 +9,12 @@ import {
   Timestamp,
   updateDoc,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  db,
+  handleFirestoreError,
+  isFirebaseClientConfigured,
+  OperationType,
+} from '../lib/firebase';
 import type { EnquiryCategory, EnquiryStatus } from '../types/domain';
 
 export interface StoredFirestoreEnquiry {
@@ -32,6 +37,11 @@ export interface StoredFirestoreEnquiry {
  * Enforces bounded pagination (<= 50) matching Firestore security rules.
  */
 export async function listEnquiriesForStaff(maxRows = 25): Promise<StoredFirestoreEnquiry[]> {
+  if (!isFirebaseClientConfigured() || !db) {
+    throw new Error(
+      'Firebase Firestore is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   const safeLimit = Math.min(Math.max(1, Math.floor(maxRows)), 50);
   const path = 'enquiries';
   try {
@@ -75,6 +85,11 @@ export async function updateEnquiryStatus(params: {
   nextStatus: EnquiryStatus;
   assignedToUid?: string;
 }): Promise<void> {
+  if (!isFirebaseClientConfigured() || !db) {
+    throw new Error(
+      'Firebase Firestore is unavailable because client configuration is missing or invalid for this environment.'
+    );
+  }
   const path = `enquiries/${params.enquiryId}`;
   try {
     const updatePayload: Record<string, unknown> = {

@@ -1,4 +1,4 @@
-import type { AuditEventType, UserRole } from '../types/domain';
+import type { AuditEventType, UserRole } from '../types/domain.js';
 
 export const BOOTSTRAPPED_SUPER_ADMIN_EMAIL = 'saurav3498@gmail.com';
 
