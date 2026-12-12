@@ -79,6 +79,19 @@ const TEST_TOKENS: Record<string, DecodedIdToken> = {
     email_verified: true,
     role: 'MEMBER',
   }),
+  'token-member-active': makeDecodedToken({
+    uid: 'uid-member-active',
+    email: 'active-member@example.com',
+    email_verified: true,
+    role: 'MEMBER',
+    accountStatus: 'ACTIVE',
+  }),
+  'token-admin-unverified': makeDecodedToken({
+    uid: 'uid-admin-unverified',
+    email: 'admin-unverified@example.com',
+    email_verified: true,
+    role: 'ADMIN',
+  }),
   'token-suspended-member': makeDecodedToken({
     uid: 'uid-suspended-member',
     email: 'suspended@example.com',
@@ -105,24 +118,28 @@ const TEST_TOKENS: Record<string, DecodedIdToken> = {
     email: 'support@example.com',
     email_verified: true,
     role: 'SUPPORT_STAFF',
+    accountStatus: 'ACTIVE',
   }),
   'token-editor': makeDecodedToken({
     uid: 'uid-editor-1',
     email: 'editor@example.com',
     email_verified: true,
     role: 'RESEARCH_EDITOR',
+    accountStatus: 'ACTIVE',
   }),
   'token-admin': makeDecodedToken({
     uid: 'uid-admin-1',
     email: 'admin@example.com',
     email_verified: true,
     role: 'ADMIN',
+    accountStatus: 'ACTIVE',
   }),
   'token-superadmin': makeDecodedToken({
     uid: 'uid-super-1',
     email: BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toUpperCase(),
     email_verified: true,
     role: 'SUPER_ADMIN',
+    accountStatus: 'ACTIVE',
   }),
   'token-bootstrap-no-role-claim': makeDecodedToken({
     uid: 'uid-boot-no-claim',
@@ -238,7 +255,7 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
       expect(body.error).toBe('INVALID_CREDENTIALS');
     });
 
-    it('accepts active member token and ignores spoofed client role headers', async () => {
+    it('returns explicit UNVERIFIED status when accountStatus cannot be verified, honors explicit ACTIVE claims, and ignores spoofed client role headers', async () => {
       const res = await fetch(`${baseUrl}/api/auth/me`, {
         headers: {
           Authorization: 'Bearer token-member',
@@ -247,10 +264,56 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
         },
       });
       expect(res.status).toBe(200);
-      const body = (await res.json()) as { uid: string; role: string; status: string };
+      const body = (await res.json()) as {
+        uid: string;
+        role: string;
+        status: string;
+        roleSource: string;
+        permissions: string[];
+      };
       expect(body.uid).toBe('uid-member-1');
       expect(body.role).toBe('MEMBER');
-      expect(body.status).toBe('ACTIVE');
+      expect(body.status).toBe('UNVERIFIED');
+      expect(body.roleSource).toBe('token_claims_status_unverified');
+      expect(body.permissions).toEqual([]);
+
+      // Unverified staff token fails closed to MEMBER + UNVERIFIED on /api/auth/me and is blocked on privileged routes
+      const unverifiedAdminMe = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: 'Bearer token-admin-unverified' },
+      });
+      expect(unverifiedAdminMe.status).toBe(200);
+      const unverifiedAdminBody = (await unverifiedAdminMe.json()) as {
+        role: string;
+        status: string;
+        roleSource: string;
+        permissions: string[];
+      };
+      expect(unverifiedAdminBody.role).toBe('MEMBER');
+      expect(unverifiedAdminBody.status).toBe('UNVERIFIED');
+      expect(unverifiedAdminBody.roleSource).toBe('token_claims_status_unverified');
+      expect(unverifiedAdminBody.permissions).toEqual([]);
+
+      const unverifiedAdminOverview = await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Authorization: 'Bearer token-admin-unverified' },
+      });
+      expect(unverifiedAdminOverview.status).toBe(403);
+      expect(((await unverifiedAdminOverview.json()) as { error: string }).error).toBe(
+        'ACCOUNT_INACTIVE'
+      );
+
+      // Explicit ACTIVE claim is recognized honestly
+      const activeRes = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: 'Bearer token-member-active' },
+      });
+      expect(activeRes.status).toBe(200);
+      const activeBody = (await activeRes.json()) as {
+        uid: string;
+        role: string;
+        status: string;
+      };
+      expect(activeBody.uid).toBe('uid-member-active');
+      expect(activeBody.role).toBe('MEMBER');
+      expect(activeBody.status).toBe('ACTIVE');
     });
 
     it('immediately blocks SUSPENDED and CLOSED accounts (even with unexpired ADMIN/EDITOR claims) with 403 ACCOUNT_INACTIVE', async () => {
@@ -2134,7 +2197,7 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
         const meJson = (await meRes.json()) as { uid: string; role: string; status: string };
         expect(meJson.uid).toBe('uid-member-1');
         expect(meJson.role).toBe('MEMBER');
-        expect(meJson.status).toBe('ACTIVE');
+        expect(meJson.status).toBe('UNVERIFIED');
 
         // 4. POST /api/enquiries works via Vercel rewrite & preserves JSON payload
         const enqRes = await fetch(
@@ -2193,7 +2256,7 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
           {
             method: 'POST',
             headers: {
-              Authorization: 'Bearer token-member',
+              Authorization: 'Bearer token-member-active',
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({ planId: 'equity-cash' }),
@@ -2743,7 +2806,7 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
             Origin: approvedCrossOrigin,
             'X-Forwarded-Host': prodHost,
             'X-Forwarded-Proto': 'https',
-            Authorization: 'Bearer token-member',
+            Authorization: 'Bearer token-member-active',
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ planId: 'equity-cash' }),
@@ -4157,7 +4220,7 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
         expect(await meRes.json()).toMatchObject({
           uid: 'uid-member-1',
           role: 'MEMBER',
-          status: 'ACTIVE',
+          status: 'UNVERIFIED',
         });
 
         // Bare /api?__alfa_path= -> 404 NOT_FOUND

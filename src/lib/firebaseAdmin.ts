@@ -476,13 +476,13 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<DecodedIdT
   return getAuth(adminApp).verifyIdToken(trimmed, checkRevoked);
 }
 
-export type AuthoritativeAccountStatus = AccountStatus | 'INVALID';
+export type AuthoritativeAccountStatus = AccountStatus | 'UNKNOWN' | 'UNVERIFIED' | 'INVALID';
 
 export interface AuthoritativeUserAccess {
   role: UserRole;
   status: AuthoritativeAccountStatus;
   exists: boolean;
-  source: 'firestore_and_claims' | 'token_claims';
+  source: 'firestore_and_claims' | 'token_claims' | 'token_claims_status_unverified';
 }
 
 export function parseAuthoritativeStatus(raw: unknown): AuthoritativeAccountStatus {
@@ -505,6 +505,8 @@ export function parseAuthoritativeStatus(raw: unknown): AuthoritativeAccountStat
  * - Verified email addresses NEVER grant implicit SUPER_ADMIN or staff privileges.
  * - Missing Firestore profiles, malformed/non-ACTIVE statuses, or absent token role claims
  *   ALWAYS fail closed to `role: 'MEMBER'`.
+ * - Absent `accountStatus` claims when Firestore cannot be checked NEVER default to `'ACTIVE'`;
+ *   instead they resolve explicitly to `'UNVERIFIED'` with `source: 'token_claims_status_unverified'`.
  * - Initial SUPER_ADMIN status is established EXCLUSIVELY via `POST /api/admin/bootstrap-super-admin`.
  */
 export async function fetchAuthoritativeUserAccess(
@@ -513,9 +515,9 @@ export async function fetchAuthoritativeUserAccess(
   const emailVerified = decoded.email_verified === true;
   const hasExplicitClaimStatus =
     'accountStatus' in decoded && decoded.accountStatus !== undefined && decoded.accountStatus !== null;
-  const claimStatus: AuthoritativeAccountStatus = hasExplicitClaimStatus
+  const explicitClaimStatus: AuthoritativeAccountStatus | null = hasExplicitClaimStatus
     ? parseAuthoritativeStatus(decoded.accountStatus)
-    : 'ACTIVE';
+    : null;
 
   if (isAdminIamEnabled()) {
     const db = getAdminFirestore('fetchAuthoritativeUserAccess');
@@ -538,15 +540,31 @@ export async function fetchAuthoritativeUserAccess(
       };
     }
 
-    // No profile exists yet -> fail closed to MEMBER (never grant implicit SUPER_ADMIN by email).
-    return { role: 'MEMBER', status: claimStatus, exists: false, source: 'firestore_and_claims' };
+    // No profile exists yet -> fail closed to MEMBER and never default status to ACTIVE.
+    return {
+      role: 'MEMBER',
+      status: explicitClaimStatus && explicitClaimStatus !== 'ACTIVE' ? explicitClaimStatus : 'UNVERIFIED',
+      exists: false,
+      source: 'firestore_and_claims',
+    };
   }
 
-  // Fallback when Admin IAM is disabled:
-  // Reject ANY non-ACTIVE accountStatus claim and require an explicit verified role claim.
-  // Absent role claims ALWAYS fail closed to MEMBER (never implicit email-based SUPER_ADMIN).
-  if (claimStatus !== 'ACTIVE') {
-    return { role: 'MEMBER', status: claimStatus, exists: false, source: 'token_claims' };
+  // Fallback when Admin IAM is disabled (authoritative Firestore status cannot be verified):
+  // - Explicit non-ACTIVE/malformed claims are immediately rejected.
+  // - Absent `accountStatus` claims NEVER default to ACTIVE; return explicit 'UNVERIFIED'
+  //   with `source: 'token_claims_status_unverified'` so /api/auth/me reports honest status
+  //   while privileged backend endpoints continue to fail closed.
+  if (explicitClaimStatus === null) {
+    return {
+      role: 'MEMBER',
+      status: 'UNVERIFIED',
+      exists: false,
+      source: 'token_claims_status_unverified',
+    };
+  }
+
+  if (explicitClaimStatus !== 'ACTIVE') {
+    return { role: 'MEMBER', status: explicitClaimStatus, exists: false, source: 'token_claims' };
   }
 
   if (emailVerified && isValidRole(decoded.role)) {

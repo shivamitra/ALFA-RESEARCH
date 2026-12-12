@@ -26,7 +26,11 @@ import {
   sendResetPasswordEmail,
   validateRegistrationInput,
 } from '../services/authService';
-import { getOwnLatestSubscription, updateOwnProfile } from '../services/userService';
+import {
+  getOwnLatestSubscription,
+  isVerifiedActiveProfile,
+  updateOwnProfile,
+} from '../services/userService';
 import { testFirestoreConnection, type ConnectionTestResult } from '../lib/firebase';
 import type { SubscriptionRecord } from '../types/domain';
 
@@ -69,8 +73,8 @@ const ARCHITECTURE_PHASES = [
   },
   {
     phase: 'Phase 3',
-    title: 'Member Dashboard, Watchlist & Demo Research Interface',
-    state: 'Pending Security Sign-Off',
+    title: 'Member Dashboard, Watchlist & Educational Research Interface',
+    state: 'Active',
   },
   {
     phase: 'Phase 4',
@@ -98,9 +102,12 @@ export function PortalAccessPage() {
     authReady,
     profileLoading,
     profileError,
+    profileErrorKind,
+    refreshError,
     refreshProfile,
     getIdToken,
   } = useAuth();
+  const isAccountActive = isVerifiedActiveProfile(profile);
 
   // Auth tabs state
   const [activeTab, setActiveTab] = useState<AuthTab>('signin');
@@ -382,9 +389,31 @@ export function PortalAccessPage() {
             </h1>
             <p className="text-base sm:text-lg leading-relaxed text-[#526174]">
               Authenticated via Firebase Authentication and backed by hardened Cloud Firestore
-              security rules. Member and administrator dashboards will be unlocked after security
-              verification is complete.
+              security rules. Signed-in members can access their personal dashboard, study watchlist,
+              and educational library below.
             </p>
+            {user && (
+              <div className="pt-2 flex flex-wrap items-center gap-3">
+                <Link
+                  to="/dashboard"
+                  className="inline-flex items-center px-5 py-2.5 text-xs font-semibold text-white bg-[#172B4D] hover:bg-[#0F1E38] rounded-sm transition-colors"
+                >
+                  Open Member Dashboard
+                </Link>
+                <Link
+                  to="/dashboard?tab=watchlist"
+                  className="inline-flex items-center px-4 py-2.5 text-xs font-semibold text-[#172B4D] bg-[#FFFFFF] border border-[#E5E9EF] hover:border-[#172B4D] rounded-sm transition-colors"
+                >
+                  Personal Watchlist
+                </Link>
+                <Link
+                  to="/dashboard?tab=library"
+                  className="inline-flex items-center px-4 py-2.5 text-xs font-semibold text-[#172B4D] bg-[#FFFFFF] border border-[#E5E9EF] hover:border-[#172B4D] rounded-sm transition-colors"
+                >
+                  Educational Library
+                </Link>
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -783,6 +812,15 @@ export function PortalAccessPage() {
                 </div>
               )}
 
+              {refreshError && (
+                <div
+                  role="alert"
+                  className="p-3 bg-[#FFFFFF] border border-[#C64747]/40 text-xs text-[#C64747]"
+                >
+                  {refreshError}
+                </div>
+              )}
+
               <dl className="divide-y divide-[#E5E9EF] text-xs">
                 <div className="py-2.5 flex items-center justify-between gap-4">
                   <dt className="text-[#526174]">Full Name</dt>
@@ -810,7 +848,15 @@ export function PortalAccessPage() {
                 </div>
                 <div className="py-2.5 flex items-center justify-between gap-4">
                   <dt className="text-[#526174]">Account Status</dt>
-                  <dd className="font-mono text-[#172B4D]">{profile?.status || 'ACTIVE'}</dd>
+                  <dd className="font-mono text-[#172B4D]">
+                    {profile
+                      ? profile.status
+                      : profileErrorKind === 'permission_denied'
+                        ? 'RESTRICTED / UNVERIFIED'
+                        : profileError
+                          ? 'UNAVAILABLE'
+                          : 'PROFILE_NOT_SYNCED'}
+                  </dd>
                 </div>
                 <div className="py-2.5 flex items-center justify-between gap-4">
                   <dt className="text-[#526174]">Account Created</dt>
@@ -945,7 +991,7 @@ export function PortalAccessPage() {
 
                 <button
                   type="submit"
-                  disabled={profileSaving}
+                  disabled={!isAccountActive || profileSaving}
                   className="inline-flex items-center px-5 py-2.5 text-xs font-semibold text-white bg-[#172B4D] hover:bg-[#0F1E38] disabled:opacity-60 rounded-sm transition-colors"
                 >
                   {profileSaving ? 'Saving to Firestore...' : 'Save Personal Details'}

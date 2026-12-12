@@ -17,7 +17,44 @@ import {
   isFirebaseClientConfigured,
   OperationType,
 } from '../lib/firebase';
-import type { SubscriptionRecord, UserProfile } from '../types/domain';
+import type { AccountStatus, SubscriptionRecord, UserProfile } from '../types/domain';
+
+export type ProfileErrorKind = 'permission_denied' | 'config_unavailable' | 'fetch_failed';
+
+export class UserProfileAccessError extends Error {
+  readonly kind: ProfileErrorKind;
+
+  constructor(kind: ProfileErrorKind, message: string) {
+    super(message);
+    this.name = 'UserProfileAccessError';
+    this.kind = kind;
+  }
+}
+
+export function isFirestorePermissionDenied(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = String((error as { code: unknown }).code).toLowerCase();
+    if (code === 'permission-denied' || code === 'firestore/permission-denied') {
+      return true;
+    }
+  }
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return msg.includes('permission-denied') || msg.includes('missing or insufficient permissions');
+}
+
+/**
+ * Only an explicitly loaded Firestore profile with status === 'ACTIVE' is active.
+ * Missing profiles (`null`) or unverified statuses NEVER default to ACTIVE.
+ */
+export function isVerifiedActiveProfile(profile: UserProfile | null | undefined): boolean {
+  return Boolean(profile && profile.status === 'ACTIVE');
+}
+
+export function isVerifiedActiveServerStatus(
+  status: AccountStatus | 'UNKNOWN' | 'UNVERIFIED' | null | undefined
+): boolean {
+  return status === 'ACTIVE';
+}
 
 function timestampToIso(value: unknown): string {
   if (value instanceof Timestamp) {
@@ -31,7 +68,8 @@ function timestampToIso(value: unknown): string {
 
 export async function getUserProfile(uid: string): Promise<UserProfile | null> {
   if (!isFirebaseClientConfigured() || !db) {
-    throw new Error(
+    throw new UserProfileAccessError(
+      'config_unavailable',
       'Firebase Firestore is unavailable because client configuration is missing or invalid for this environment.'
     );
   }
@@ -53,6 +91,12 @@ export async function getUserProfile(uid: string): Promise<UserProfile | null> {
       updatedAt: timestampToIso(data.updatedAt),
     };
   } catch (error) {
+    if (isFirestorePermissionDenied(error)) {
+      throw new UserProfileAccessError(
+        'permission_denied',
+        'Access to your member profile was denied by Cloud Firestore security rules. Account verification may be pending or your account may currently be restricted.'
+      );
+    }
     handleFirestoreError(error, OperationType.GET, path);
   }
 }

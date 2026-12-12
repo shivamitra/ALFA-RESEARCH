@@ -1,0 +1,841 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 1: Global Default-Deny Safety Net (Covers All Undeclared & Nested Paths)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Security, Active-Status & Validation Primitives
+    // =========================================================================
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
+    }
+
+    function tokenEmailLower() {
+      return (request.auth != null && ('email' in request.auth.token) && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function isBootstrappedSuperAdminEmail(email) {
+      return email is string && email.lower() == 'saurav3498@gmail.com';
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function currentUserDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // CRITICAL: Suspended and closed users lose ALL privileges immediately.
+    function isActiveUserDoc() {
+      return currentUserDocExists() && currentUserData().status == 'ACTIVE';
+    }
+
+    function isActiveMember() {
+      return isSignedIn() && isActiveUserDoc();
+    }
+
+    function isVerifiedActiveMember() {
+      return isVerifiedUser() && isActiveUserDoc();
+    }
+
+    // Fail-closed retirement check: ANY existing /complianceSettings/bootstrap document
+    // (even if malformed) is treated as bootstrap retirement and can never grant elevation.
+    function isBootstrapRetired() {
+      return exists(/databases/$(database)/documents/complianceSettings/bootstrap);
+    }
+
+    // Strict verified-retirement check used solely to guard client MEMBER signup for the
+    // designated bootstrap email (a malformed marker still blocks client MEMBER creation).
+    function isBootstrapProperlyRetired() {
+      return exists(/databases/$(database)/documents/complianceSettings/bootstrap) &&
+        ('retired' in get(/databases/$(database)/documents/complianceSettings/bootstrap).data) &&
+        get(/databases/$(database)/documents/complianceSettings/bootstrap).data.retired == true;
+    }
+
+    // Authoritative RBAC strictly requires a verified Firebase Auth email AND an existing
+    // ACTIVE /users/{uid} profile document created via server-side bootstrap or admin workflows.
+    // Verified email addresses NEVER grant implicit Super Admin or staff privileges.
+    function activeVerifiedRole() {
+      return isVerifiedActiveMember() ? currentUserData().role : '';
+    }
+
+    function isSuperAdmin() {
+      return activeVerifiedRole() == 'SUPER_ADMIN';
+    }
+
+    function isAdmin() {
+      return activeVerifiedRole() in ['SUPER_ADMIN', 'ADMIN'];
+    }
+
+    function isResearchEditor() {
+      return activeVerifiedRole() in ['SUPER_ADMIN', 'ADMIN', 'RESEARCH_EDITOR'];
+    }
+
+    function isSupportStaff() {
+      return activeVerifiedRole() in ['SUPER_ADMIN', 'ADMIN', 'SUPPORT_STAFF'];
+    }
+
+    function hasBoundedListLimit() {
+      return request.query.limit != null && request.query.limit > 0 && request.query.limit <= 50;
+    }
+
+    // =========================================================================
+    // Regulatory Activation Gate & Subscription Entitlement Helpers
+    // =========================================================================
+
+    function complianceDocExists() {
+      return exists(/databases/$(database)/documents/complianceSettings/global);
+    }
+
+    function complianceData() {
+      return get(/databases/$(database)/documents/complianceSettings/global).data;
+    }
+
+    function hasValidVerificationChecklist(c) {
+      return ('verificationChecklist' in c) &&
+        c.verificationChecklist is map &&
+        c.verificationChecklist.keys().hasAll([
+          'registrationEligibilityVerified',
+          'entityDisclosuresRecorded',
+          'qualificationsVerified',
+          'complianceOfficerRecorded',
+          'clientDocumentationApproved',
+          'riskDisclosuresApproved',
+          'feeStructureApproved',
+          'auditProceduresEstablished',
+          'legalSignOffCompleted'
+        ]) &&
+        c.verificationChecklist.registrationEligibilityVerified == true &&
+        c.verificationChecklist.entityDisclosuresRecorded == true &&
+        c.verificationChecklist.qualificationsVerified == true &&
+        c.verificationChecklist.complianceOfficerRecorded == true &&
+        c.verificationChecklist.clientDocumentationApproved == true &&
+        c.verificationChecklist.riskDisclosuresApproved == true &&
+        c.verificationChecklist.feeStructureApproved == true &&
+        c.verificationChecklist.auditProceduresEstablished == true &&
+        c.verificationChecklist.legalSignOffCompleted == true;
+    }
+
+    function isRegulatedResearchActive() {
+      return complianceDocExists() && hasRegulatedResearchFlags(complianceData());
+    }
+
+    function hasRegulatedResearchFlags(c) {
+      return c.regulatoryStatus == 'AUTHORIZED_RESEARCH' &&
+        c.registrationVerified == true &&
+        c.requiredDisclosuresApproved == true &&
+        c.legalReviewCompleted == true &&
+        c.paidResearchDistributionEnabled == true &&
+        hasValidVerificationChecklist(c);
+    }
+
+    function isPaidSubscriptionActive() {
+      return complianceDocExists() && hasPaidSubscriptionFlags(complianceData());
+    }
+
+    function hasPaidSubscriptionFlags(c) {
+      return c.regulatoryStatus == 'AUTHORIZED_RESEARCH' &&
+        c.registrationVerified == true &&
+        c.requiredDisclosuresApproved == true &&
+        c.legalReviewCompleted == true &&
+        c.paidSubscriptionCollectionEnabled == true &&
+        hasValidVerificationChecklist(c);
+    }
+
+    function isActivePaidSubDoc(sub) {
+      return sub.uid == request.auth.uid &&
+        sub.status == 'ACTIVE' &&
+        sub.planId in ['equity-cash', 'futures-options', 'combined-research'];
+    }
+
+    // Strictly separates paid research entitlements from educational-access accounts.
+    // Deterministic per-user entitlement doc `/subscriptions/{uid}` is managed exclusively
+    // by trusted server-side Admin SDK / verified webhook workflows.
+    function hasActivePaidResearchEntitlement() {
+      return isVerifiedActiveMember() &&
+        isPaidSubscriptionActive() &&
+        exists(/databases/$(database)/documents/subscriptions/$(request.auth.uid)) &&
+        isActivePaidSubDoc(get(/databases/$(database)/documents/subscriptions/$(request.auth.uid)).data);
+    }
+
+    function isMemberVisibleResearchStatus(status) {
+      return status in ['Published', 'Active', 'Target Reached', 'Stop-Loss Reached', 'Closed'];
+    }
+
+    function isOutcomeConcludedCallStatus(status) {
+      return status in ['Target Reached', 'Stop-Loss Reached', 'Closed'];
+    }
+
+    function isOutcomeParentEligible(parent, classification) {
+      return (
+        classification == 'Actual' &&
+        isRegulatedResearchActive() &&
+        parent.isIllustrativeDemo == false &&
+        isOutcomeConcludedCallStatus(parent.status)
+      ) || (
+        classification == 'Illustrative' &&
+        parent.isIllustrativeDemo == true &&
+        isMemberVisibleResearchStatus(parent.status)
+      ) || (
+        classification == 'Backtested' &&
+        isMemberVisibleResearchStatus(parent.status)
+      );
+    }
+
+    function canMemberReadOutcomeParent(parent, classification) {
+      return isMemberVisibleResearchStatus(parent.status) && (
+        (classification == 'Illustrative' && isVerifiedActiveMember() && parent.isIllustrativeDemo == true) ||
+        (classification in ['Backtested', 'Actual'] && isRegulatedResearchActive() && hasActivePaidResearchEntitlement() && parent.isIllustrativeDemo == false)
+      );
+    }
+
+    function canMemberReadOutcome(outcomeData) {
+      return exists(/databases/$(database)/documents/researchCalls/$(outcomeData.researchCallId)) &&
+        canMemberReadOutcomeParent(
+          get(/databases/$(database)/documents/researchCalls/$(outcomeData.researchCallId)).data,
+          outcomeData.resultClassification
+        );
+    }
+
+    function isValidEmailString(val) {
+      return val is string && val.size() >= 3 && val.size() <= 160 && val.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints (Synchronized with firebase-blueprint.json)
+    // =========================================================================
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'status',
+          'emailVerified', 'termsAccepted', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'phone', 'role', 'status',
+          'emailVerified', 'termsAccepted', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        isValidEmailString(data.email) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 20)) &&
+        data.role in ['SUPER_ADMIN', 'ADMIN', 'RESEARCH_EDITOR', 'SUPPORT_STAFF', 'MEMBER'] &&
+        data.status in ['ACTIVE', 'PENDING_VERIFICATION', 'SUSPENDED', 'CLOSED'] &&
+        data.emailVerified is bool &&
+        data.termsAccepted is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidResearchCall(data) {
+      return data.keys().hasAll([
+          'instrumentName', 'exchange', 'symbol', 'category',
+          'entryMin', 'entryMax', 'stopLoss', 'investmentHorizon',
+          'rationale', 'riskClassification', 'status', 'revisionNumber',
+          'isIllustrativeDemo', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'instrumentName', 'exchange', 'symbol', 'category',
+          'entryMin', 'entryMax', 'stopLoss', 'investmentHorizon',
+          'rationale', 'riskClassification', 'status', 'revisionNumber',
+          'isIllustrativeDemo', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.instrumentName is string && data.instrumentName.size() >= 2 && data.instrumentName.size() <= 120 &&
+        data.exchange in ['NSE', 'BSE'] &&
+        data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 32 && data.symbol.matches('^[A-Z0-9_\\-&]+$') &&
+        data.category in [
+          'EQUITY_INTRADAY', 'EQUITY_BTST', 'EQUITY_SWING', 'EQUITY_DELIVERY',
+          'FO_INDEX_OPTIONS', 'FO_STOCK_OPTIONS', 'FO_STOCK_FUTURES', 'FO_EXPIRY'
+        ] &&
+        data.entryMin is number && data.entryMin > 0 &&
+        data.entryMax is number && data.entryMax >= data.entryMin &&
+        data.stopLoss is number && data.stopLoss > 0 &&
+        data.investmentHorizon is string && data.investmentHorizon.size() >= 2 && data.investmentHorizon.size() <= 80 &&
+        data.rationale is string && data.rationale.size() >= 20 && data.rationale.size() <= 5000 &&
+        data.riskClassification in ['Moderate', 'Moderately High', 'High'] &&
+        data.status in [
+          'Draft', 'Under Review', 'Published', 'Active',
+          'Target Reached', 'Stop-Loss Reached', 'Closed', 'Cancelled', 'Suspended'
+        ] &&
+        data.revisionNumber is int && data.revisionNumber >= 1 &&
+        data.isIllustrativeDemo is bool &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidResearchRevision(data) {
+      return data.keys().hasAll(['researchCallId', 'revisionNumber', 'changeSummary', 'editedByUid', 'createdAt']) &&
+        data.keys().hasOnly(['researchCallId', 'revisionNumber', 'changeSummary', 'editedByUid', 'createdAt']) &&
+        isValidId(data.researchCallId) &&
+        data.revisionNumber is int && data.revisionNumber >= 1 &&
+        data.changeSummary is string && data.changeSummary.size() >= 5 && data.changeSummary.size() <= 1000 &&
+        isValidId(data.editedByUid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidResearchOutcome(data) {
+      return data.keys().hasAll([
+          'researchCallId', 'entryPrice', 'exitPrice', 'transactionCostBps',
+          'corporateActionsAdjusted', 'priceDataSource', 'resultClassification',
+          'holdingPeriodDays', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'researchCallId', 'entryPrice', 'exitPrice', 'transactionCostBps',
+          'corporateActionsAdjusted', 'priceDataSource', 'resultClassification',
+          'holdingPeriodDays', 'createdAt'
+        ]) &&
+        isValidId(data.researchCallId) &&
+        data.entryPrice is number && data.entryPrice > 0 &&
+        data.exitPrice is number && data.exitPrice > 0 &&
+        data.transactionCostBps is number && data.transactionCostBps >= 0 &&
+        data.corporateActionsAdjusted is bool &&
+        data.priceDataSource is string && data.priceDataSource.size() >= 2 && data.priceDataSource.size() <= 120 &&
+        data.resultClassification in ['Illustrative', 'Backtested', 'Actual'] &&
+        data.holdingPeriodDays is number && data.holdingPeriodDays >= 0 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWatchlistItem(data) {
+      return data.keys().hasAll(['uid', 'symbol', 'exchange', 'instrumentName', 'category', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'symbol', 'exchange', 'instrumentName', 'category', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 32 &&
+        data.exchange in ['NSE', 'BSE'] &&
+        data.instrumentName is string && data.instrumentName.size() >= 2 && data.instrumentName.size() <= 120 &&
+        data.category is string && data.category.size() >= 2 && data.category.size() <= 60 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['uid', 'title', 'body', 'category', 'read', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'title', 'body', 'category', 'read', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.body is string && data.body.size() >= 2 && data.body.size() <= 1000 &&
+        data.category in ['compliance', 'editorial', 'research', 'account'] &&
+        data.read is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidArticle(data) {
+      return data.keys().hasAll(['slug', 'title', 'category', 'excerpt', 'published', 'authorUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['slug', 'title', 'category', 'excerpt', 'published', 'authorUid', 'createdAt', 'updatedAt']) &&
+        data.slug is string && data.slug.size() >= 3 && data.slug.size() <= 128 && data.slug.matches('^[a-z0-9\\-]+$') &&
+        data.title is string && data.title.size() >= 4 && data.title.size() <= 180 &&
+        data.category is string && data.category.size() >= 2 && data.category.size() <= 60 &&
+        data.excerpt is string && data.excerpt.size() >= 10 && data.excerpt.size() <= 600 &&
+        data.published is bool &&
+        isValidId(data.authorUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEnquiry(data) {
+      return data.keys().hasAll([
+          'fullName', 'email', 'phone', 'category', 'subject',
+          'message', 'status', 'source', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'fullName', 'email', 'phone', 'category', 'subject',
+          'message', 'status', 'source', 'assignedToUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
+        isValidEmailString(data.email) &&
+        data.phone is string && data.phone.size() >= 8 && data.phone.size() <= 20 &&
+        data.category in [
+          'general_enquiry', 'methodology_question', 'educational_content',
+          'membership_information', 'compliance_or_legal', 'institutional_media'
+        ] &&
+        data.subject is string && data.subject.size() >= 4 && data.subject.size() <= 150 &&
+        data.message is string && data.message.size() >= 20 && data.message.size() <= 2500 &&
+        data.status in ['NEW', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'] &&
+        data.source in ['public_contact_form', 'member_portal'] &&
+        (!('assignedToUid' in data) || isValidId(data.assignedToUid)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidComplaint(data) {
+      return data.keys().hasAll([
+          'uid', 'complainantName', 'email', 'subject',
+          'description', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'complainantName', 'email', 'subject',
+          'description', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.complainantName is string && data.complainantName.size() >= 2 && data.complainantName.size() <= 120 &&
+        isValidEmailString(data.email) &&
+        data.subject is string && data.subject.size() >= 4 && data.subject.size() <= 160 &&
+        data.description is string && data.description.size() >= 20 && data.description.size() <= 3000 &&
+        data.status in ['OPEN', 'UNDER_REVIEW', 'RESOLVED', 'CLOSED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // 1. users (PII Isolated; Server-Governed Role & Status; Zero Self-Escalation)
+    // =========================================================================
+    match /users/{userId} {
+      // Active owners read own doc (or check own non-existent profile); Admins read all; Support Staff read MEMBER accounts only
+      allow get: if isValidId(userId) && (
+        (isOwner(userId) && (resource == null || existing().status == 'ACTIVE')) ||
+        isAdmin() ||
+        (isSupportStaff() && resource != null && existing().role == 'MEMBER')
+      );
+
+      allow list: if hasBoundedListLimit() && (
+        isAdmin() ||
+        (isSupportStaff() && existing().role == 'MEMBER')
+      );
+
+      // Self-registration ALWAYS assigns role == 'MEMBER', status == 'ACTIVE', normalized email match.
+      // Designated bootstrap Super Admin email is blocked from creating a client MEMBER profile
+      // before the one-time server bootstrap completes and writes /complianceSettings/bootstrap.
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        (!isBootstrappedSuperAdminEmail(tokenEmailLower()) || (isBootstrapRetired() && isBootstrapProperlyRetired())) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email.lower() == tokenEmailLower() &&
+        incoming().role == 'MEMBER' &&
+        incoming().status == 'ACTIVE' &&
+        incoming().emailVerified == isVerifiedUser() &&
+        incoming().termsAccepted == true &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      // Client updates are strictly limited to ACTIVE owners editing personal fields or syncing
+      // emailVerified from their verified Firebase Auth token.
+      // Role and status mutations MUST occur via trusted server Admin SDK so Firestore,
+      // Auth custom claims, refresh-token revocation, and immutable audit logs stay synchronized
+      // and neither Admins nor Members can ever tamper with Super Admin privileges.
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        existing().status == 'ACTIVE' &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().role == existing().role &&
+        incoming().status == existing().status &&
+        incoming().termsAccepted == existing().termsAccepted &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().emailVerified == isVerifiedUser() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'phone', 'emailVerified', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 2. subscriptions (Active Owner Read-Own; Strictly Server Admin SDK Write Only)
+    // =========================================================================
+    match /subscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && (
+        isAdmin() ||
+        (resource != null && isActiveMember() && existing().uid == request.auth.uid)
+      );
+      allow list: if (isActiveMember() && existing().uid == request.auth.uid) ||
+        (isAdmin() && hasBoundedListLimit());
+
+      // Zero direct client creation, modification, or deletion of subscription entitlements.
+      // Managed exclusively by trusted backend services and verified Razorpay webhooks.
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // 3. payments (Active Owner Read-Own; Strictly Server Admin SDK Write Only)
+    // =========================================================================
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (
+        isAdmin() ||
+        (resource != null && isActiveMember() && existing().uid == request.auth.uid)
+      );
+      allow list: if (isActiveMember() && existing().uid == request.auth.uid) ||
+        (isAdmin() && hasBoundedListLimit());
+
+      // Zero direct client creation, modification, or deletion of financial payment ledgers.
+      // Prevents forged payments and orphaned ledger entries outside verified webhook flows.
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // Atomic Research Revision & Call Transition Helpers
+    // =========================================================================
+
+    function hasMatchingAtomicRevision(callId, nextRev) {
+      return !exists(/databases/$(database)/documents/researchRevisions/$(callId + '_rev_' + string(nextRev))) &&
+        existsAfter(/databases/$(database)/documents/researchRevisions/$(callId + '_rev_' + string(nextRev))) &&
+        isAtomicRevisionDocValid(
+          getAfter(/databases/$(database)/documents/researchRevisions/$(callId + '_rev_' + string(nextRev))).data,
+          callId,
+          nextRev
+        );
+    }
+
+    function isAtomicRevisionDocValid(revData, callId, nextRev) {
+      return revData.researchCallId == callId &&
+        revData.revisionNumber == nextRev &&
+        revData.editedByUid == request.auth.uid;
+    }
+
+    function matchesAtomicParentCallIncrement(callId, revNum) {
+      return exists(/databases/$(database)/documents/researchCalls/$(callId)) &&
+        existsAfter(/databases/$(database)/documents/researchCalls/$(callId)) &&
+        get(/databases/$(database)/documents/researchCalls/$(callId)).data.revisionNumber + 1 == revNum &&
+        getAfter(/databases/$(database)/documents/researchCalls/$(callId)).data.revisionNumber == revNum;
+    }
+
+    function canApplyResearchCallTier(callId, keys, adminFlag, editorFlag) {
+      return (
+        // Tier 1: Research Editor edits Draft or submits Draft -> Under Review (cannot publish)
+        (editorFlag &&
+          existing().status == 'Draft' &&
+          incoming().status in ['Draft', 'Under Review'] &&
+          incoming().revisionNumber == existing().revisionNumber &&
+          keys.hasOnly([
+            'instrumentName', 'exchange', 'symbol', 'category',
+            'entryMin', 'entryMax', 'stopLoss', 'investmentHorizon',
+            'rationale', 'riskClassification', 'status', 'updatedAt'
+          ])) ||
+        // Tier 2: Admin pre-publication review / approval (Draft or Under Review -> Published/Active/Cancelled/Suspended)
+        // ALL non-demo transitions into any member-visible status strictly require isRegulatedResearchActive().
+        (adminFlag &&
+          existing().status in ['Draft', 'Under Review'] &&
+          incoming().status in ['Draft', 'Under Review', 'Published', 'Active', 'Cancelled', 'Suspended'] &&
+          (incoming().isIllustrativeDemo == true || !isMemberVisibleResearchStatus(incoming().status) || isRegulatedResearchActive()) &&
+          incoming().revisionNumber == existing().revisionNumber &&
+          keys.hasOnly([
+            'entryMin', 'entryMax', 'stopLoss', 'investmentHorizon',
+            'rationale', 'riskClassification', 'status', 'updatedAt'
+          ])) ||
+        // Tier 3: Admin lifecycle status transition on Published/Active call (no parameter edits)
+        (adminFlag &&
+          existing().status in ['Published', 'Active'] &&
+          incoming().status in ['Active', 'Target Reached', 'Stop-Loss Reached', 'Closed', 'Cancelled', 'Suspended'] &&
+          (incoming().isIllustrativeDemo == true || !isMemberVisibleResearchStatus(incoming().status) || isRegulatedResearchActive()) &&
+          incoming().revisionNumber == existing().revisionNumber &&
+          keys.hasOnly(['status', 'updatedAt'])) ||
+        // Tier 4: Controlled post-publication correction on Published/Active call
+        // Strictly requires incrementing revisionNumber by exactly +1 AND writing the matching
+        // researchRevisions/{callId}_rev_{revisionNumber} record in the SAME atomic batch/transaction.
+        (adminFlag &&
+          existing().status in ['Published', 'Active'] &&
+          incoming().status == existing().status &&
+          (incoming().isIllustrativeDemo == true || isRegulatedResearchActive()) &&
+          incoming().revisionNumber == existing().revisionNumber + 1 &&
+          keys.hasOnly([
+            'entryMin', 'entryMax', 'stopLoss', 'investmentHorizon',
+            'rationale', 'riskClassification', 'revisionNumber', 'updatedAt'
+          ]) &&
+          hasMatchingAtomicRevision(callId, incoming().revisionNumber))
+      );
+    }
+
+    // =========================================================================
+    // 4. researchCalls (Draft Isolation, Compliance Gate, Entitlement & Revision Control)
+    // =========================================================================
+    match /researchCalls/{callId} {
+      allow get: if isValidId(callId) && (
+        isResearchEditor() ||
+        (resource != null && isVerifiedActiveMember() && existing().isIllustrativeDemo == true && isMemberVisibleResearchStatus(existing().status)) ||
+        (resource != null && isRegulatedResearchActive() && hasActivePaidResearchEntitlement() && existing().isIllustrativeDemo == false && isMemberVisibleResearchStatus(existing().status))
+      );
+
+      allow list: if (isResearchEditor() && hasBoundedListLimit()) ||
+        (isVerifiedActiveMember() && existing().isIllustrativeDemo == true && isMemberVisibleResearchStatus(existing().status)) ||
+        (isRegulatedResearchActive() && hasActivePaidResearchEntitlement() && existing().isIllustrativeDemo == false && isMemberVisibleResearchStatus(existing().status));
+
+      // Research Editors can create Drafts only (cannot bypass approval to Published)
+      allow create: if isResearchEditor() &&
+        isValidId(callId) &&
+        isValidResearchCall(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().status == 'Draft' &&
+        incoming().revisionNumber == 1 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(callId) &&
+        isValidResearchCall(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().isIllustrativeDemo == existing().isIllustrativeDemo &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        canApplyResearchCallTier(
+          callId,
+          incoming().diff(existing()).affectedKeys(),
+          isAdmin(),
+          isResearchEditor()
+        );
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 5. researchRevisions (Strictly Append-Only Atomic Immutable Snapshots)
+    // =========================================================================
+    match /researchRevisions/{revisionId} {
+      allow get: if isValidId(revisionId) && (
+        isResearchEditor() ||
+        (
+          resource != null &&
+          isRegulatedResearchActive() &&
+          hasActivePaidResearchEntitlement() &&
+          exists(/databases/$(database)/documents/researchCalls/$(existing().researchCallId)) &&
+          isMemberVisibleResearchStatus(get(/databases/$(database)/documents/researchCalls/$(existing().researchCallId)).data.status)
+        )
+      );
+      allow list: if isResearchEditor() && hasBoundedListLimit();
+
+      // Must be created atomically in the same batch/transaction that increments the parent call's revisionNumber
+      allow create: if isAdmin() &&
+        isValidId(revisionId) &&
+        isValidResearchRevision(incoming()) &&
+        revisionId == incoming().researchCallId + '_rev_' + string(incoming().revisionNumber) &&
+        incoming().editedByUid == request.auth.uid &&
+        matchesAtomicParentCallIncrement(incoming().researchCallId, incoming().revisionNumber) &&
+        incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 6. researchOutcomes (Documented Closures; Compliance-Gated Actuals)
+    // =========================================================================
+    match /researchOutcomes/{outcomeId} {
+      allow get: if isValidId(outcomeId) && (
+        isResearchEditor() ||
+        (resource != null && canMemberReadOutcome(existing()))
+      );
+      allow list: if (isResearchEditor() && hasBoundedListLimit()) ||
+        (hasBoundedListLimit() && canMemberReadOutcome(existing()));
+
+      // Enforces parent researchCall lifecycle eligibility:
+      // - Rejects outcomes on Draft, Under Review, Cancelled, or Suspended calls.
+      // - Actual outcomes strictly require AUTHORIZED_RESEARCH, non-demo parent call,
+      //   and a concluded status (Target Reached, Stop-Loss Reached, or Closed).
+      allow create: if isAdmin() &&
+        isValidId(outcomeId) &&
+        isValidResearchOutcome(incoming()) &&
+        exists(/databases/$(database)/documents/researchCalls/$(incoming().researchCallId)) &&
+        isOutcomeParentEligible(
+          get(/databases/$(database)/documents/researchCalls/$(incoming().researchCallId)).data,
+          incoming().resultClassification
+        ) &&
+        incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 7. watchlists (Strictly Active User-Owned)
+    // =========================================================================
+    match /watchlists/{watchlistId} {
+      allow get: if isValidId(watchlistId) && isActiveMember() && resource != null && existing().uid == request.auth.uid;
+      allow list: if isActiveMember() && existing().uid == request.auth.uid;
+
+      allow create: if isActiveMember() &&
+        isValidId(watchlistId) &&
+        isValidWatchlistItem(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isActiveMember() &&
+        isValidId(watchlistId) &&
+        isValidWatchlistItem(incoming()) &&
+        existing().uid == request.auth.uid &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['category', 'notes', 'updatedAt']);
+
+      allow delete: if isValidId(watchlistId) && isActiveMember() && existing().uid == request.auth.uid;
+    }
+
+    // =========================================================================
+    // 8. notifications (Active Member Read & Mark-Read; Admin Create to Valid User)
+    // =========================================================================
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (
+        isAdmin() ||
+        (resource != null && isActiveMember() && existing().uid == request.auth.uid)
+      );
+      allow list: if (isActiveMember() && existing().uid == request.auth.uid) ||
+        (isAdmin() && hasBoundedListLimit());
+
+      allow create: if isAdmin() &&
+        isValidId(notificationId) &&
+        isValidNotification(incoming()) &&
+        exists(/databases/$(database)/documents/users/$(incoming().uid)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isActiveMember() &&
+        isValidId(notificationId) &&
+        isValidNotification(incoming()) &&
+        existing().uid == request.auth.uid &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 9. articles (Published Educational Content Public; Active Editor/Admin Manage)
+    // =========================================================================
+    match /articles/{articleId} {
+      allow get: if isValidId(articleId) && (
+        isResearchEditor() ||
+        (resource != null && existing().published == true)
+      );
+      allow list: if existing().published == true || (isResearchEditor() && hasBoundedListLimit());
+
+      allow create: if isResearchEditor() &&
+        isValidId(articleId) &&
+        isValidArticle(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isResearchEditor() &&
+        isValidId(articleId) &&
+        isValidArticle(incoming()) &&
+        incoming().authorUid == existing().authorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'excerpt', 'published', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(articleId);
+    }
+
+    // =========================================================================
+    // 10. enquiries (Server-Only Create via Admin SDK; Active Support Staff Manage)
+    // =========================================================================
+    match /enquiries/{enquiryId} {
+      allow get: if isValidId(enquiryId) && isSupportStaff();
+      allow list: if isSupportStaff() && hasBoundedListLimit();
+
+      // Direct public / client creation is strictly DENIED to prevent rate-limit & spam bypass.
+      // Enquiries must be persisted exclusively by POST /api/enquiries via Firebase Admin SDK.
+      allow create: if false;
+
+      allow update: if isSupportStaff() &&
+        isValidId(enquiryId) &&
+        isValidEnquiry(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          !('assignedToUid' in incoming()) ||
+          (
+            isValidId(incoming().assignedToUid) &&
+            exists(/databases/$(database)/documents/users/$(incoming().assignedToUid)) &&
+            get(/databases/$(database)/documents/users/$(incoming().assignedToUid)).data.status == 'ACTIVE'
+          )
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assignedToUid', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 11. complaints (Verified Active Member Own & Active Support Staff Manage)
+    // =========================================================================
+    match /complaints/{complaintId} {
+      allow get: if isValidId(complaintId) && (
+        isSupportStaff() ||
+        (resource != null && isActiveMember() && existing().uid == request.auth.uid)
+      );
+      allow list: if (isActiveMember() && existing().uid == request.auth.uid) ||
+        (isSupportStaff() && hasBoundedListLimit());
+
+      allow create: if isVerifiedActiveMember() &&
+        isValidId(complaintId) &&
+        isValidComplaint(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email.lower() == tokenEmailLower() &&
+        incoming().status == 'OPEN' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSupportStaff() &&
+        isValidId(complaintId) &&
+        isValidComplaint(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 12. auditLogs (Strictly Server Admin SDK Append-Only; Zero Client Writes)
+    // =========================================================================
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin() && hasBoundedListLimit();
+
+      // Zero direct client creation, modification, or deletion.
+      // All audit logs are appended exclusively by trusted backend Admin SDK operations.
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // 13. complianceSettings (Admin Read Only; Strictly Server Admin SDK Write Only)
+    // =========================================================================
+    match /complianceSettings/{settingId} {
+      // Restricted from unauthenticated public access so internal UIDs are never exposed.
+      // Public website reads safe compliance status via GET /api/compliance/status.
+      allow get: if isValidId(settingId) && settingId == 'global' && isAdmin();
+      allow list: if false;
+
+      // Zero direct client writes: all compliance updates must pass through the server
+      // Super Admin API which enforces verification invariants and immutable audit logging.
+      allow create, update, delete: if false;
+    }
+  }
+}

@@ -17,7 +17,8 @@ const NAV_ITEMS = [
 export function SiteHeader() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const { user } = useAuth();
-  const portalLabel = user ? 'My Account' : 'Member Login';
+  const portalTarget = user ? '/dashboard' : '/portal';
+  const portalLabel = user ? 'Member Dashboard' : 'Member Login';
 
   return (
     <header className="sticky top-0 z-40 bg-[#FFFFFF]/95 backdrop-blur-sm border-b border-[#E5E9EF]">
@@ -69,7 +70,7 @@ export function SiteHeader() {
         {/* Zone 3: Member Login + Primary CTA */}
         <div className="flex items-center gap-4 shrink-0">
           <Link
-            to="/portal"
+            to={portalTarget}
             className="hidden md:inline-block text-[13px] font-medium text-[#526174] hover:text-[#172B4D] transition-colors whitespace-nowrap shrink-0"
           >
             {portalLabel}
@@ -115,7 +116,7 @@ export function SiteHeader() {
             ))}
             <div className="pt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Link
-                to="/portal"
+                to={portalTarget}
                 onClick={() => setMobileMenuOpen(false)}
                 className="inline-flex items-center justify-center px-4 py-2.5 text-sm font-semibold text-[#172B4D] border border-[#E5E9EF] hover:border-[#172B4D] transition-colors rounded-sm"
               >

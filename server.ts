@@ -542,6 +542,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
   }
 
   const authenticate = createAuthMiddleware(options.tokenVerifier, options.userAccessResolver);
+  const authenticateSessionMe = createAuthMiddleware(
+    options.tokenVerifier,
+    options.userAccessResolver,
+    { allowUnverifiedStatus: true }
+  );
   const requireRegulatedResearchGate = createRegulatoryGateMiddleware(
     getComplianceState,
     'research'
@@ -819,8 +824,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.json(serializeComplianceStatus(state ?? createDefaultComplianceConfig()));
   });
 
-  // Verified caller identity, active status & server-resolved RBAC permissions
-  app.get('/api/auth/me', authenticate, (req: AuthenticatedRequest, res) => {
+  // Verified caller identity, status & server-resolved RBAC permissions
+  app.get('/api/auth/me', authenticateSessionMe, (req: AuthenticatedRequest, res) => {
     const user = req.authUser!;
     res.json({
       uid: user.uid,
@@ -829,7 +834,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       role: user.role,
       status: user.status,
       roleSource: user.roleSource,
-      permissions: ROLE_PERMISSIONS_MATRIX[user.role],
+      permissions: user.status === 'ACTIVE' ? ROLE_PERMISSIONS_MATRIX[user.role] : [],
     });
   });
 

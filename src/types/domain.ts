@@ -157,9 +157,57 @@ export interface WatchlistItem {
   symbol: string;
   exchange: 'NSE' | 'BSE';
   instrumentName: string;
-  category: ResearchCategory;
+  category: string;
   notes?: string;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface ServerSessionInfo {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  role: UserRole;
+  status: AccountStatus | 'UNKNOWN' | 'UNVERIFIED';
+  roleSource: string;
+  permissions: string[];
+}
+
+export interface EducationalStudy {
+  id: string;
+  slug: string;
+  kind: 'monograph' | 'framework' | 'firestore_article' | 'illustrative_demo';
+  title: string;
+  subtitle: string;
+  category: string;
+  readTimeMinutes?: number;
+  horizon?: string;
+  riskClassification: string;
+  publishedLabel: string;
+  excerpt: string;
+  keyTakeaways: string[];
+  sections: Array<{
+    heading: string;
+    paragraphs: string[];
+    marginNote?: {
+      label: string;
+      text: string;
+    };
+  }>;
+  disclaimerNote: string;
+  imageUrl?: string;
+  imageCaption?: string;
+  seriesId?: string;
+  firestoreCallMeta?: {
+    symbol: string;
+    exchange: 'NSE' | 'BSE';
+    entryMin: number;
+    entryMax: number;
+    stopLoss: number;
+    status: ResearchStatus;
+    revisionNumber: number;
+    isIllustrativeDemo: true;
+  };
 }
 
 export type BillingPeriod = 'monthly' | 'quarterly' | 'annual';

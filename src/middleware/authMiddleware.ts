@@ -6,17 +6,18 @@ import {
   isFirebaseAuthIamError,
   REQUIRED_ADMIN_IAM_ROLES,
   verifyFirebaseIdToken,
+  type AuthoritativeAccountStatus,
   type AuthoritativeUserAccess,
 } from '../lib/firebaseAdmin.js';
 import { isValidRole, normalizeEmail } from '../config/rbac.js';
-import type { AccountStatus, UserRole } from '../types/domain.js';
+import type { UserRole } from '../types/domain.js';
 
 export interface AuthenticatedUser {
   uid: string;
   email: string;
   emailVerified: boolean;
   role: UserRole;
-  status: AccountStatus;
+  status: AuthoritativeAccountStatus;
   roleSource: AuthoritativeUserAccess['source'];
 }
 
@@ -27,13 +28,17 @@ export interface AuthenticatedRequest extends Request {
 export type TokenVerifier = (idToken: string) => Promise<DecodedIdToken>;
 export type UserAccessResolver = (decoded: DecodedIdToken) => Promise<AuthoritativeUserAccess>;
 
+export interface AuthMiddlewareOptions {
+  allowUnverifiedStatus?: boolean;
+}
+
 /**
  * Resolves the caller's trusted role strictly from explicit verified Firebase token claims.
  *
  * SECURITY:
  * - Never reads or trusts role values from request headers, query params, or request bodies.
  * - Never grants SUPER_ADMIN solely from an email address or absent role claim.
- * - Immediately downgrades unverified accounts and non-ACTIVE accounts.
+ * - Immediately downgrades unverified accounts, missing status claims, and non-ACTIVE accounts.
  * - Defaults strictly to 'MEMBER' (fail closed).
  */
 export function resolveTrustedRoleFromToken(decoded: DecodedIdToken): UserRole {
@@ -44,9 +49,9 @@ export function resolveTrustedRoleFromToken(decoded: DecodedIdToken): UserRole {
     ? typeof decoded.accountStatus === 'string'
       ? decoded.accountStatus
       : 'INVALID'
-    : 'ACTIVE';
+    : 'UNVERIFIED';
 
-  // Fail closed on ANY non-ACTIVE account status (including PENDING_VERIFICATION, SUSPENDED, CLOSED, malformed)
+  // Fail closed unless account status is explicitly ACTIVE and email is verified
   if (claimStatus !== 'ACTIVE' || !emailVerified) {
     return 'MEMBER';
   }
@@ -60,8 +65,11 @@ export function resolveTrustedRoleFromToken(decoded: DecodedIdToken): UserRole {
 
 export function createAuthMiddleware(
   verifier: TokenVerifier = verifyFirebaseIdToken,
-  accessResolver: UserAccessResolver = fetchAuthoritativeUserAccess
+  accessResolver: UserAccessResolver = fetchAuthoritativeUserAccess,
+  options: AuthMiddlewareOptions = {}
 ) {
+  const allowUnverifiedStatus = options.allowUnverifiedStatus === true;
+
   return async function authenticateRequest(
     req: AuthenticatedRequest,
     res: Response,
@@ -96,18 +104,24 @@ export function createAuthMiddleware(
       }
 
       const access = await accessResolver(decoded);
+      const isUnverifiedFallback =
+        access.status === 'UNVERIFIED' || access.status === 'UNKNOWN';
 
       // CRITICAL: Identical to Firestore rules (`isActiveUserDoc()`):
-      // ONLY status === 'ACTIVE' may access protected backend routes.
-      // PENDING_VERIFICATION, SUSPENDED, CLOSED, missing, malformed, or unknown statuses are DENIED.
-      if (access.status !== 'ACTIVE') {
+      // ONLY status === 'ACTIVE' may access protected backend action routes.
+      // SUSPENDED, CLOSED, PENDING_VERIFICATION, INVALID are ALWAYS DENIED (including /api/auth/me).
+      // Diagnostic /api/auth/me may inspect UNVERIFIED/UNKNOWN status when Admin IAM is disabled
+      // without ever representing the session as ACTIVE.
+      if (access.status !== 'ACTIVE' && !(allowUnverifiedStatus && isUnverifiedFallback)) {
         res.status(403).json({
           error: 'ACCOUNT_INACTIVE',
           status: access.status,
           message:
             access.status === 'PENDING_VERIFICATION'
               ? 'Account verification is pending. Complete account verification before accessing protected resources.'
-              : 'Your account is not active. Access to protected resources has been denied.',
+              : access.status === 'UNVERIFIED' || access.status === 'UNKNOWN'
+                ? 'Authoritative account status could not be verified. Protected operations require verified ACTIVE status.'
+                : 'Your account is not active. Access to protected resources has been denied.',
         });
         return;
       }

@@ -13,6 +13,8 @@ import { MembershipPage } from './pages/MembershipPage';
 import { ContactPage } from './pages/ContactPage';
 import { LegalDocumentPage } from './pages/LegalDocumentPage';
 import { PortalAccessPage } from './pages/PortalAccessPage';
+import { MemberDashboardPage } from './pages/MemberDashboardPage';
+import { ResearchDetailPage } from './pages/ResearchDetailPage';
 
 function NotFoundPage() {
   return (
@@ -53,6 +55,8 @@ export default function App() {
                 <Route path="/contact" element={<ContactPage />} />
                 <Route path="/legal/:docType" element={<LegalDocumentPage />} />
                 <Route path="/portal" element={<PortalAccessPage />} />
+                <Route path="/dashboard" element={<MemberDashboardPage />} />
+                <Route path="/dashboard/research/:slug" element={<ResearchDetailPage />} />
                 <Route path="*" element={<NotFoundPage />} />
               </Routes>
             </PublicLayout>

@@ -2,7 +2,12 @@ import React, { createContext, useCallback, useContext, useEffect, useState } fr
 import { Navigate } from 'react-router-dom';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, isFirebaseClientConfigured } from '../lib/firebase';
-import { getUserProfile } from '../services/userService';
+import {
+  getUserProfile,
+  isFirestorePermissionDenied,
+  UserProfileAccessError,
+  type ProfileErrorKind,
+} from '../services/userService';
 import { resolveEffectiveClientRole } from '../services/authService';
 import type { UserProfile, UserRole } from '../types/domain';
 
@@ -13,7 +18,9 @@ interface AuthContextValue {
   authReady: boolean;
   profileLoading: boolean;
   profileError: string | null;
-  refreshProfile: () => Promise<void>;
+  profileErrorKind: ProfileErrorKind | null;
+  refreshError: string | null;
+  refreshProfile: () => Promise<boolean>;
   getIdToken: (forceRefresh?: boolean) => Promise<string | null>;
 }
 
@@ -24,9 +31,20 @@ const AuthContext = createContext<AuthContextValue>({
   authReady: false,
   profileLoading: false,
   profileError: null,
-  refreshProfile: async () => {},
+  profileErrorKind: null,
+  refreshError: null,
+  refreshProfile: async () => false,
   getIdToken: async () => null,
 });
+
+export async function reloadUserSessionWithFreshToken(
+  currentUser: Pick<User, 'reload' | 'getIdToken'>,
+  onReloaded: () => Promise<void>
+): Promise<void> {
+  await currentUser.reload();
+  await currentUser.getIdToken(true);
+  await onReloaded();
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
@@ -34,26 +52,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileErrorKind, setProfileErrorKind] = useState<ProfileErrorKind | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [, setSessionRevision] = useState(0);
 
   const loadProfileForUser = useCallback(async (firebaseUser: User | null) => {
     if (!firebaseUser) {
       setProfile(null);
       setProfileError(null);
+      setProfileErrorKind(null);
       setProfileLoading(false);
       return;
     }
 
     setProfileLoading(true);
     setProfileError(null);
+    setProfileErrorKind(null);
     try {
       const fetched = await getUserProfile(firebaseUser.uid);
       setProfile(fetched);
     } catch (err) {
-      setProfileError(
-        err instanceof Error
-          ? 'Unable to load member profile from Firestore.'
-          : 'Unable to load member profile.'
-      );
+      if (err instanceof UserProfileAccessError) {
+        setProfileErrorKind(err.kind);
+        setProfileError(err.message);
+      } else if (isFirestorePermissionDenied(err)) {
+        setProfileErrorKind('permission_denied');
+        setProfileError(
+          'Access to your member profile was denied by Cloud Firestore security rules. Account verification may be pending or your account may currently be restricted.'
+        );
+      } else {
+        setProfileErrorKind('fetch_failed');
+        setProfileError(
+          err instanceof Error
+            ? 'Unable to load member profile from Firestore.'
+            : 'Unable to load member profile.'
+        );
+      }
       setProfile(null);
     } finally {
       setProfileLoading(false);
@@ -64,6 +98,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!isFirebaseClientConfigured() || !auth) {
       setUser(null);
       setProfile(null);
+      setProfileErrorKind('config_unavailable');
       setProfileError(
         'Authentication is unavailable because Firebase client configuration is missing or invalid for this environment.'
       );
@@ -73,6 +108,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
+      setRefreshError(null);
       setAuthReady(true);
       void loadProfileForUser(firebaseUser);
     });
@@ -80,11 +116,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => unsubscribe();
   }, [loadProfileForUser]);
 
-  const refreshProfile = useCallback(async () => {
-    if (auth?.currentUser) {
-      await auth.currentUser.reload();
-      setUser(auth.currentUser);
-      await loadProfileForUser(auth.currentUser);
+  const refreshProfile = useCallback(async (): Promise<boolean> => {
+    if (!auth?.currentUser) return false;
+    setRefreshError(null);
+    try {
+      const current = auth.currentUser;
+      await reloadUserSessionWithFreshToken(current, async () => {
+        setUser(current);
+        setSessionRevision((prev) => prev + 1);
+        await loadProfileForUser(current);
+      });
+      return true;
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? `Unable to refresh verification status and authentication token: ${err.message}`
+          : 'Unable to refresh verification status and authentication token. Please sign in again and retry.';
+      setRefreshError(msg);
+      return false;
     }
   }, [loadProfileForUser]);
 
@@ -104,6 +153,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         authReady,
         profileLoading,
         profileError,
+        profileErrorKind,
+        refreshError,
         refreshProfile,
         getIdToken,
       }}
