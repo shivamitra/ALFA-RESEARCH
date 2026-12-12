@@ -592,5 +592,119 @@ describe('Phase 2J.3 — Server Firebase Isolation & Fail-Closed Admin Credentia
   });
 });
 
+describe('Phase 3B — Controlled Local Cutover to alfa-research', () => {
+  const LOCAL_DEV_ALFA_ENV = {
+    VITE_APP_ENV: 'development',
+    VITE_FIREBASE_PROJECT_ID: 'alfa-research',
+    VITE_FIREBASE_API_KEY: 'AIzaSyBSEzqKnhmaqMstS1HM8teuGFa2jFs-9_8',
+    VITE_FIREBASE_AUTH_DOMAIN: 'alfa-research.firebaseapp.com',
+    VITE_FIREBASE_MESSAGING_SENDER_ID: '612490772769',
+    VITE_FIREBASE_APP_ID: '1:612490772769:web:321d8f0934f46662b27e60',
+    VITE_FIREBASE_DATABASE_ID: '(default)',
+    FIREBASE_PROJECT_ID: 'alfa-research',
+    FIREBASE_DATABASE_ID: '(default)',
+    FIREBASE_ADMIN_IAM_ENABLED: 'false',
+  };
+
+  it('resolves explicit local development alfa-research configuration for both client and server with (default) DB and no Storage', () => {
+    const client = resolveFirebaseClientConfig(LOCAL_DEV_ALFA_ENV, OLD_FIXTURE_CONFIG);
+    expect(isFirebaseClientConfigured(client)).toBe(true);
+    expect(client.projectId).toBe('alfa-research');
+    expect(client.firestoreDatabaseId).toBe('(default)');
+    expect(client.authDomain).toBe('alfa-research.firebaseapp.com');
+    expect(client.storageBucket).toBeUndefined();
+
+    const server = resolveServerProjectConfig(LOCAL_DEV_ALFA_ENV, OLD_FIXTURE_CONFIG);
+    expect(server.projectId).toBe('alfa-research');
+    expect(server.effectiveClientProjectId).toBe('alfa-research');
+    expect(server.firestoreDatabaseId).toBe('(default)');
+    expect(server.configSource).toBe('environment');
+    expect(server.clientServerProjectMismatch).toBe(false);
+
+    const status = getServerFirebaseStatus(LOCAL_DEV_ALFA_ENV);
+    expect(status).toMatchObject({
+      configured: true,
+      projectId: 'alfa-research',
+      firestoreDatabaseId: '(default)',
+      configSource: 'environment',
+      clientServerProjectMismatch: false,
+      tokenVerificationAvailable: true,
+      adminIamMode: 'CLIENT_SDK_WITH_HARDENED_RULES',
+    });
+  });
+
+  it('rejects legacy omega-safeguard-r2sm5 as an active target and fails closed on missing project config in strict modes', () => {
+    for (const strictFlags of [
+      { VITE_REQUIRE_EXPLICIT_FIREBASE_CONFIG: 'true', FIREBASE_REQUIRE_EXPLICIT_FIREBASE_CONFIG: 'true' },
+      { VITE_APP_ENV: 'production', NODE_ENV: 'production' },
+      { VITE_APP_ENV: 'staging', API_ONLY_MODE: 'true' },
+      { VITE_APP_ENV: 'preview', VERCEL: '1' },
+    ]) {
+      const clientOmega = resolveFirebaseClientConfig(
+        {
+          ...LOCAL_DEV_ALFA_ENV,
+          ...strictFlags,
+          VITE_FIREBASE_PROJECT_ID: 'omega-safeguard-r2sm5',
+        },
+        OLD_FIXTURE_CONFIG
+      );
+      expect(isFirebaseClientConfigured(clientOmega)).toBe(false);
+      expect(clientOmega.projectId).toBe('');
+
+      const serverOmega = resolveServerProjectConfig(
+        {
+          ...strictFlags,
+          FIREBASE_PROJECT_ID: 'omega-safeguard-r2sm5',
+          VITE_FIREBASE_PROJECT_ID: 'omega-safeguard-r2sm5',
+        },
+        OLD_FIXTURE_CONFIG
+      );
+      expect(serverOmega.projectId).toBeNull();
+      expect(serverOmega.configSource).toBe('unconfigured');
+
+      const clientMissing = resolveFirebaseClientConfig({ ...strictFlags }, OLD_FIXTURE_CONFIG);
+      expect(isFirebaseClientConfigured(clientMissing)).toBe(false);
+      expect(clientMissing.projectId).toBe('');
+
+      const serverMissing = resolveServerProjectConfig({ ...strictFlags }, OLD_FIXTURE_CONFIG);
+      expect(serverMissing.projectId).toBeNull();
+      expect(serverMissing.configSource).toBe('unconfigured');
+    }
+  });
+
+  it('keeps local .env (when present) aligned on alfa-research / (default) while preserving legacy rollback files unchanged', async () => {
+    const activeRollbackRaw = fs.readFileSync(
+      path.join(ROOT, 'firebase-applet-config.json'),
+      'utf-8'
+    );
+    const backupRollbackRaw = fs.readFileSync(
+      path.join(ROOT, 'firebase-applet-config.backup.json'),
+      'utf-8'
+    );
+    expect(backupRollbackRaw).toBe(activeRollbackRaw);
+    expect((JSON.parse(activeRollbackRaw) as { projectId: string }).projectId).toBe(
+      'omega-safeguard-r2sm5'
+    );
+
+    const localEnvPath = path.join(ROOT, '.env');
+    if (fs.existsSync(localEnvPath)) {
+      const dotenv = await import('dotenv');
+      const parsedEnv = dotenv.parse(fs.readFileSync(localEnvPath, 'utf-8'));
+      const clientFromEnv = resolveFirebaseClientConfig(parsedEnv, OLD_FIXTURE_CONFIG);
+      const serverFromEnv = resolveServerProjectConfig(parsedEnv, OLD_FIXTURE_CONFIG);
+      const statusFromEnv = getServerFirebaseStatus(parsedEnv);
+
+      expect(isFirebaseClientConfigured(clientFromEnv)).toBe(true);
+      expect(clientFromEnv.projectId).toBe('alfa-research');
+      expect(clientFromEnv.firestoreDatabaseId).toBe('(default)');
+      expect(clientFromEnv.storageBucket).toBeUndefined();
+      expect(serverFromEnv.projectId).toBe('alfa-research');
+      expect(serverFromEnv.firestoreDatabaseId).toBe('(default)');
+      expect(serverFromEnv.clientServerProjectMismatch).toBe(false);
+      expect(statusFromEnv.adminIamMode).toBe('CLIENT_SDK_WITH_HARDENED_RULES');
+    }
+  });
+});
+
 
 
