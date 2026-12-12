@@ -2354,7 +2354,7 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
       };
 
       expect(config.framework).toBe('vite');
-      expect(config.installCommand).toBe('npm ci --legacy-peer-deps');
+      expect(config.installCommand).toBe('npm ci');
       expect(config.buildCommand).toBe('VITE_REQUIRE_EXPLICIT_FIREBASE_CONFIG=true npm run build');
       expect(config.outputDirectory).toBe('dist');
 
