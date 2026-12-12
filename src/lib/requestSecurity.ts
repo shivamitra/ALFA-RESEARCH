@@ -391,15 +391,51 @@ export function normalizeVercelApiRequestUrl(rawUrl: string | undefined): Normal
 
   // Case 1: Rewritten via vercel.json `?__alfa_path=...`
   if (pathParams.length === 1) {
-    if (rawPathname !== '/api/index' && rawPathname !== '/api/index/') {
-      return {
-        ok: false,
-        status: 400,
-        error: 'INVALID_REQUEST_PATH',
-        message: 'Invalid request path.',
-      };
+    if (rawPathname === '/api/index' || rawPathname === '/api/index/') {
+      return validateAndNormalizeApiRelativePath(pathParams[0], suffix);
     }
-    return validateAndNormalizeApiRelativePath(pathParams[0], suffix);
+
+    if (rawPathname === '/api' || rawPathname === '/api/' || rawPathname.startsWith('/api/')) {
+      const rawRelativePath =
+        rawPathname === '/api' || rawPathname === '/api/'
+          ? ''
+          : rawPathname.slice('/api/'.length);
+
+      const pathnameResult = validateAndNormalizeApiRelativePath(rawRelativePath, suffix);
+      if (!pathnameResult.ok) {
+        return pathnameResult;
+      }
+
+      const paramResult = validateAndNormalizeApiRelativePath(pathParams[0], suffix);
+      if (!paramResult.ok) {
+        return paramResult.status === 400
+          ? paramResult
+          : {
+              ok: false,
+              status: 400,
+              error: 'INVALID_REQUEST_PATH',
+              message: 'Invalid request path.',
+            };
+      }
+
+      if (pathnameResult.normalizedUrl !== paramResult.normalizedUrl) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'INVALID_REQUEST_PATH',
+          message: 'Invalid request path.',
+        };
+      }
+
+      return pathnameResult;
+    }
+
+    return {
+      ok: false,
+      status: 400,
+      error: 'INVALID_REQUEST_PATH',
+      message: 'Invalid request path.',
+    };
   }
 
   // Case 2: Direct call to `/api/index` without `__alfa_path`

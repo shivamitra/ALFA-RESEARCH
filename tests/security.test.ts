@@ -4038,5 +4038,158 @@ describe('ALFA RESEARCH — Phase 2C Backend Security & Authorization Unit/Integ
       }
     });
   });
-});
 
+  describe('11. Vercel Original-Path-Preserving Rewrite Normalization Regression Tests', () => {
+    it('accepts Vercel original-path-preserving rewrites when rawPathname and __alfa_path independently validate to the exact same URL, while rejecting mismatches and traversal', () => {
+      // 1. Original-path-preserving rewrite formats delivered by Vercel
+      expect(normalizeVercelApiRequestUrl('/api/health?__alfa_path=health')).toEqual({
+        ok: true,
+        normalizedUrl: '/api/health',
+      });
+      expect(normalizeVercelApiRequestUrl('/api/health/?__alfa_path=health')).toEqual({
+        ok: true,
+        normalizedUrl: '/api/health',
+      });
+      expect(normalizeVercelApiRequestUrl('/api/auth/me?__alfa_path=auth/me')).toEqual({
+        ok: true,
+        normalizedUrl: '/api/auth/me',
+      });
+      expect(
+        normalizeVercelApiRequestUrl(
+          '/api/admin/users/uid_123/role?__alfa_path=admin/users/uid_123/role&tag=a&tag=b'
+        )
+      ).toEqual({
+        ok: true,
+        normalizedUrl: '/api/admin/users/uid_123/role?tag=a&tag=b',
+      });
+      expect(
+        normalizeVercelApiRequestUrl(
+          '/api/regulated/subscriptions/checkout?__alfa_path=regulated%2Fsubscriptions%2Fcheckout&plan=equity-cash'
+        )
+      ).toEqual({
+        ok: true,
+        normalizedUrl: '/api/regulated/subscriptions/checkout?plan=equity-cash',
+      });
+      expect(normalizeVercelApiRequestUrl('/api?__alfa_path=')).toEqual({
+        ok: true,
+        normalizedUrl: '/api',
+      });
+      expect(normalizeVercelApiRequestUrl('/api/?__alfa_path=')).toEqual({
+        ok: true,
+        normalizedUrl: '/api',
+      });
+
+      // 2. Existing /api/index rewrite and direct /api/health formats continue working
+      expect(normalizeVercelApiRequestUrl('/api/index?__alfa_path=health')).toEqual({
+        ok: true,
+        normalizedUrl: '/api/health',
+      });
+      expect(normalizeVercelApiRequestUrl('/api/index/?__alfa_path=auth/me&tag=a')).toEqual({
+        ok: true,
+        normalizedUrl: '/api/auth/me?tag=a',
+      });
+      expect(normalizeVercelApiRequestUrl('/api/health')).toEqual({
+        ok: true,
+        normalizedUrl: '/api/health',
+      });
+
+      // 3. Mismatched path vs __alfa_path parameter, traversal, encoding, and duplicate params MUST fail closed
+      const rejectedCases = [
+        '/api/health?__alfa_path=admin/overview',
+        '/api?__alfa_path=health',
+        '/api/health?__alfa_path=',
+        '/api/health?__alfa_path=_proxy',
+        '/api/admin/../health?__alfa_path=health',
+        '/api/health?__alfa_path=admin/../health',
+        '/api/admin/../health?__alfa_path=admin/../health',
+        '/api/admin%2f..%2fhealth?__alfa_path=health',
+        '/api/health?__alfa_path=admin%252f..%252fhealth',
+        '/api/health?__alfa_path=/health',
+        '/api/health?__alfa_path=health&__alfa_path=health',
+        '/other/health?__alfa_path=health',
+      ];
+      for (const badUrl of rejectedCases) {
+        expect(normalizeVercelApiRequestUrl(badUrl), `Expected 400 for ${badUrl}`).toMatchObject({
+          ok: false,
+          status: 400,
+          error: 'INVALID_REQUEST_PATH',
+        });
+      }
+
+      // 4. Forbidden first segment matching in both -> 404 NOT_FOUND
+      expect(normalizeVercelApiRequestUrl('/api/_proxy?__alfa_path=_proxy')).toMatchObject({
+        ok: false,
+        status: 404,
+        error: 'NOT_FOUND',
+      });
+    });
+
+    it('routes live HTTP requests for /api/health?__alfa_path=health, /api/auth/me?__alfa_path=auth/me, and nested queries through Express while failing closed on mismatches', async () => {
+      const srv = await startTestServer({
+        apiOnlyMode: true,
+        requireProxySecret: false,
+        trustVercelClientIp: true,
+        enforceOriginProtection: true,
+        normalizeVercelRewritePath: true,
+        allowInsecureLocalhost: true,
+        isAdminIamEnabledFn: () => true,
+      });
+
+      try {
+        // Original-path-preserving rewrite: /api/health?__alfa_path=health -> 200
+        const healthRes = await fetch(
+          `${srv.baseUrl}/api/health?${VERCEL_INTERNAL_PATH_PARAM}=health`
+        );
+        expect(healthRes.status).toBe(200);
+        expect(await healthRes.json()).toEqual({
+          ok: true,
+          regulatoryStatus: 'DEVELOPMENT_EDUCATIONAL',
+        });
+
+        // Original-path-preserving rewrite: /api/auth/me?__alfa_path=auth/me -> 200 with Bearer token
+        const meRes = await fetch(
+          `${srv.baseUrl}/api/auth/me?${VERCEL_INTERNAL_PATH_PARAM}=auth/me&tag=a`,
+          {
+            headers: { Authorization: 'Bearer token-member' },
+          }
+        );
+        expect(meRes.status).toBe(200);
+        expect(await meRes.json()).toMatchObject({
+          uid: 'uid-member-1',
+          role: 'MEMBER',
+          status: 'ACTIVE',
+        });
+
+        // Bare /api?__alfa_path= -> 404 NOT_FOUND
+        const bareRes = await fetch(`${srv.baseUrl}/api?${VERCEL_INTERNAL_PATH_PARAM}=`);
+        expect(bareRes.status).toBe(404);
+        expect(((await bareRes.json()) as { error: string }).error).toBe('NOT_FOUND');
+
+        // Legacy /api/index?__alfa_path=health and direct /api/health still succeed
+        expect((await fetch(`${srv.baseUrl}/api/index?${VERCEL_INTERNAL_PATH_PARAM}=health`)).status).toBe(
+          200
+        );
+        expect((await fetch(`${srv.baseUrl}/api/health`)).status).toBe(200);
+
+        // Mismatched override and traversal remain 400 INVALID_REQUEST_PATH
+        const mismatchRes = await fetch(
+          `${srv.baseUrl}/api/health?${VERCEL_INTERNAL_PATH_PARAM}=admin/overview`
+        );
+        expect(mismatchRes.status).toBe(400);
+        expect(((await mismatchRes.json()) as { error: string }).error).toBe(
+          'INVALID_REQUEST_PATH'
+        );
+
+        const traversalRes = await fetch(
+          `${srv.baseUrl}/api/health?${VERCEL_INTERNAL_PATH_PARAM}=admin/../health`
+        );
+        expect(traversalRes.status).toBe(400);
+        expect(((await traversalRes.json()) as { error: string }).error).toBe(
+          'INVALID_REQUEST_PATH'
+        );
+      } finally {
+        await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+      }
+    });
+  });
+});
